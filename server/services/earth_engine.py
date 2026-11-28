@@ -10,90 +10,52 @@ Requires authentication: run `earthengine authenticate` first.
 """
 
 import ee
-import numpy as np
-from typing import Dict, Any, Optional, List
+import threading
+import time
+from typing import Dict, Any, Optional
 import os
-import json
-import math
+
 
 # ── Module-level state ──
 _initialized = False
 _init_error = None
+_retry_after = 0.0
+_init_lock = threading.Lock()
 
 
 def _ensure_initialized():
-    """Lazy initialization — only connects to EE when first needed.
-    Uses a timeout to prevent blocking the server if EE auth is slow.
-    """
-    global _initialized, _init_error
-
-    if _initialized:
-        return True
-    if _init_error:
-        return False
-
-    import threading
-
-    def _try_init():
-        global _initialized, _init_error
+    """Use configured credentials only. Retry transient failures after a cooldown."""
+    global _initialized, _init_error, _retry_after
+    with _init_lock:
+        if _initialized or time.monotonic() < _retry_after:
+            return _initialized
+        project = os.getenv("EE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT")
+        if not project:
+            _init_error = "Set EE_PROJECT_ID to enable Earth Engine."
+            return False
         try:
-            # Try service account first (for production/headless)
-            sa_email = os.environ.get("EE_SERVICE_ACCOUNT", "")
-            sa_key_path = os.environ.get("EE_KEY_PATH", "")
-
-            if sa_email and sa_key_path and os.path.exists(sa_key_path):
-                credentials = ee.ServiceAccountCredentials(sa_email, sa_key_path)
-                ee.Initialize(credentials)
+            if os.getenv("EE_SERVICE_ACCOUNT") and os.getenv("EE_KEY_PATH"):
+                creds = ee.ServiceAccountCredentials(os.environ["EE_SERVICE_ACCOUNT"], os.environ["EE_KEY_PATH"])
             else:
-                # Fall back to browser-based auth (for development)
-                ee_project = (
-                    os.environ.get("EE_PROJECT_ID")
-                    or os.environ.get("GOOGLE_CLOUD_PROJECT")
-                    or os.environ.get("GCP_PROJECT")
-                )
-                if not ee_project:
-                    # Check if project is recorded in credentials file
-                    creds_path = os.path.expanduser("~/.config/earthengine/credentials")
-                    if os.path.exists(creds_path):
-                        try:
-                            with open(creds_path, "r") as f:
-                                c_data = json.load(f)
-                                ee_project = c_data.get("project")
-                        except Exception:
-                            pass
-
-                if ee_project:
-                    ee.Initialize(project=ee_project)
-                else:
-                    ee.Initialize()
-
+                creds = ee.data.get_persistent_credentials()
+            ee.data.setDeadline(45_000)
+            ee.Initialize(creds, project=project)
             _initialized = True
-        except Exception as e:
-            _init_error = str(e)
-
-    thread = threading.Thread(target=_try_init, daemon=True)
-    thread.start()
-    thread.join(timeout=15)  # Wait at most 15 seconds
-
-    if thread.is_alive():
-        _init_error = "Earth Engine initialization timed out (15s). Check credentials and network."
-        return False
-
-    return _initialized
-
-
-def _resolve_aoi(lat: float, lon: float, buffer_m: int = 5000, geojson_geom: Optional[Dict] = None) -> ee.Geometry:
-    """
-    Resolves the analysis AOI from either a user-supplied GeoJSON geometry
-    or a lat/lon + buffer fallback.
-    """
-    if geojson_geom:
-        try:
-            return ee.Geometry(geojson_geom)
+            _init_error = None
         except Exception:
-            pass  # Fall through to point buffer
-    point = ee.Geometry.Point([lon, lat])
-    return point.buffer(buffer_m)
+            _init_error = "Earth Engine authentication or initialization failed. Check project access and credentials."
+            _retry_after = time.monotonic() + 60
+        return _initialized
+
+
+def _resolve_aoi(lat, lon, buffer_m=5000, geojson_geom=None):
+    if geojson_geom is None:
+        return ee.Geometry.Point([lon, lat]).buffer(buffer_m)
+    if geojson_geom["type"] == "Point":
+        point = ee.Geometry.Point(geojson_geom["coordinates"])
+        radius = geojson_geom.get("radius")
+        return point.buffer(radius or 30)
+    return ee.Geometry(geojson_geom)
 
 
 def check_earth_engine_status() -> Dict[str, Any]:
@@ -115,12 +77,9 @@ def check_earth_engine_status() -> Dict[str, Any]:
 
 
 def _mask_s2_clouds(image):
-    """Apply QA60 cloud mask and scale Sentinel-2 reflectance to 0-1."""
-    qa = image.select("QA60")
-    cloud_bit = 1 << 10
-    cirrus_bit = 1 << 11
-    mask = qa.bitwiseAnd(cloud_bit).eq(0).And(qa.bitwiseAnd(cirrus_bit).eq(0))
-    return image.updateMask(mask).divide(10000)
+    """Keep vegetation, bare ground and water using the L2A scene classification."""
+    scl = image.select("SCL")
+    return image.updateMask(scl.gte(4).And(scl.lte(6))).divide(10000)
 
 
 def _get_s2_composite(aoi: ee.Geometry, year: int, max_cloud: int = 20):
@@ -131,7 +90,7 @@ def _get_s2_composite(aoi: ee.Geometry, year: int, max_cloud: int = 20):
     s2 = (
         ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
         .filterBounds(aoi)
-        .filterDate(f"{year}-01-01", f"{year}-12-31")
+        .filterDate(f"{year}-01-01", f"{year + 1}-01-01")
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", max_cloud))
     )
 
@@ -142,7 +101,7 @@ def _get_s2_composite(aoi: ee.Geometry, year: int, max_cloud: int = 20):
     # Compute mean cloud percentage across scenes
     mean_cloud = s2.aggregate_mean("CLOUDY_PIXEL_PERCENTAGE").getInfo()
 
-    composite = s2.map(_mask_s2_clouds).median()
+    composite = s2.map(_mask_s2_clouds).median().setDefaultProjection(ee.Image(s2.sort("system:time_start").first()).select("B8").projection())
     return composite, count, mean_cloud
 
 
@@ -171,44 +130,35 @@ def get_sentinel2_composite(
                 "scene_count": 0,
             }
 
-        # Extract band values
-        bands = ["B2", "B3", "B4", "B8", "B11", "B12"]
-        stats = composite.select(bands).reduceRegion(
-            reducer=ee.Reducer.mean(),
-            geometry=aoi,
-            scale=10,
-            maxPixels=1e8,
-        ).getInfo()
+        return _index_stats(composite, aoi, year, count, mean_cloud, enhanced=False)
+    except Exception:
+        return {"status": "error", "error": "Earth Engine could not compute optical statistics."}
 
-        # Compute spectral indices
-        b4 = stats.get("B4", 0)  # Red
-        b3 = stats.get("B3", 0)  # Green
-        b2 = stats.get("B2", 0)  # Blue
-        b8 = stats.get("B8", 0)  # NIR
-        b11 = stats.get("B11", 0)  # SWIR1
-        b12 = stats.get("B12", 0)  # SWIR2
 
-        ndvi = (b8 - b4) / (b8 + b4) if (b8 + b4) > 0 else 0
-        ndwi = (b3 - b8) / (b3 + b8) if (b3 + b8) > 0 else 0
-        ndbi = (b11 - b8) / (b11 + b8) if (b11 + b8) > 0 else 0
-
-        return {
-            "status": "success",
-            "source": "Google Earth Engine — Sentinel-2 L2A",
-            "scene_count": count,
-            "year": year,
-            "bands": stats,
-            "indices": {
-                "ndvi": round(ndvi, 4),
-                "ndwi": round(ndwi, 4),
-                "ndbi": round(ndbi, 4),
-            },
-            "mean_cloud_pct": round(mean_cloud, 2) if mean_cloud is not None else None,
-            "data_quality": "real_multispectral",
-        }
-
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+def _index_stats(composite, aoi, year, count, cloud, enhanced):
+    bands = ["B2", "B3", "B4", "B8", "B11", "B12"]
+    pairs = {"ndvi": ("B8", "B4"), "ndwi": ("B3", "B8"), "ndbi": ("B11", "B8")}
+    if enhanced:
+        pairs.update(ndmi=("B8", "B11"), nbr=("B8", "B12"), mndwi=("B3", "B11"))
+    image = composite.select(bands)
+    indices = list(pairs)
+    for name, pair in pairs.items():
+        image = image.addBands(composite.normalizedDifference(list(pair)).rename(name))
+    if enhanced:
+        red, nir, blue = (composite.select(b) for b in ("B4", "B8", "B2"))
+        difference = nir.subtract(red)
+        evi_den = nir.add(red.multiply(6)).subtract(blue.multiply(7.5)).add(1)
+        evi = difference.multiply(2.5).divide(evi_den).updateMask(evi_den.neq(0))
+        savi = difference.multiply(1.5).divide(nir.add(red).add(0.5))
+        image = image.addBands(evi.rename("evi")).addBands(savi.rename("savi"))
+        indices.extend(["evi", "savi"])
+    values = image.reduceRegion(ee.Reducer.mean(), aoi, 10, maxPixels=1e8).getInfo()
+    if any(values.get(name) is None for name in indices):
+        return {"status": "no_data", "error": "No valid optical measurements for this area and year."}
+    return {"status": "success", "year": year, "scene_count": count, "mean_cloud_pct": cloud,
+            "indices": {name: round(values[name], 4) for name in indices},
+            "bands": {name: values.get(name) for name in bands},
+            "source": "Earth Engine Sentinel-2 L2A", "data_quality": "real_multispectral"}
 
 
 def get_sentinel1_sar(
@@ -230,7 +180,7 @@ def get_sentinel1_sar(
         s1 = (
             ee.ImageCollection("COPERNICUS/S1_GRD")
             .filterBounds(aoi)
-            .filterDate(f"{year}-01-01", f"{year}-12-31")
+            .filterDate(f"{year}-01-01", f"{year + 1}-01-01")
             .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
             .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
             .filter(ee.Filter.eq("instrumentMode", "IW"))
@@ -258,7 +208,9 @@ def get_sentinel1_sar(
         vh_db = stats.get("VH", None)
 
         # VV/VH ratio (useful for structural classification)
-        vv_vh_ratio = (vv_db - vh_db) if vv_db and vh_db else None
+        if vv_db is None or vh_db is None:
+            return {"status": "no_data", "error": "No valid dual-polarization pixels."}
+        vv_vh_ratio = vv_db - vh_db
 
         return {
             "status": "success",
@@ -266,16 +218,16 @@ def get_sentinel1_sar(
             "scene_count": count,
             "year": year,
             "backscatter": {
-                "vv_db": round(vv_db, 2) if vv_db else None,
-                "vh_db": round(vh_db, 2) if vh_db else None,
-                "vv_vh_ratio_db": round(vv_vh_ratio, 2) if vv_vh_ratio else None,
+                "vv_db": round(vv_db, 2) if vv_db is not None else None,
+                "vh_db": round(vh_db, 2) if vh_db is not None else None,
+                "vv_vh_ratio_db": round(vv_vh_ratio, 2) if vv_vh_ratio is not None else None,
             },
             "interpretation": interpret_sar(vv_db, vh_db),
             "data_quality": "real_sar",
         }
 
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+    except Exception:
+        return {"status": "error", "error": "Earth Engine could not complete this operation."}
 
 
 def interpret_sar(vv_db: Optional[float], vh_db: Optional[float]) -> str:
@@ -342,110 +294,50 @@ def get_bitemporal_indices(
         delta_ndwi = ndwi_b.subtract(ndwi_a).rename("delta_ndwi")
         delta_ndbi = ndbi_b.subtract(ndbi_a).rename("delta_ndbi")
 
-        # ── Step 3: AOI-level mean statistics (for report text) ──
-        mean_stats = (
-            delta_ndvi.addBands(delta_ndwi).addBands(delta_ndbi)
-            .addBands(ndvi_a.rename("ndvi_baseline"))
-            .addBands(ndvi_b.rename("ndvi_target"))
-            .addBands(ndbi_a.rename("ndbi_baseline"))
-            .addBands(ndbi_b.rename("ndbi_target"))
-            .addBands(ndwi_a.rename("ndwi_baseline"))
-            .addBands(ndwi_b.rename("ndwi_target"))
-            .reduceRegion(
-                reducer=ee.Reducer.mean(),
-                geometry=aoi,
-                scale=10,
-                maxPixels=1e8,
-            )
-        ).getInfo()
+        deltas = delta_ndvi.addBands(delta_ndwi).addBands(delta_ndbi)
+        valid = deltas.mask().reduce(ee.Reducer.min())
+        period_indices = (ndvi_a.rename("ndvi_baseline").addBands(ndvi_b.rename("ndvi_target"))
+                          .addBands(ndbi_a.rename("ndbi_baseline")).addBands(ndbi_b.rename("ndbi_target"))
+                          .addBands(ndwi_a.rename("ndwi_baseline")).addBands(ndwi_b.rename("ndwi_target")))
+        grid = dict(geometry=aoi, scale=20, crs=composite_a.select("B8").projection(), maxPixels=1e8)
+        stats = deltas.addBands(period_indices).updateMask(valid).reduceRegion(ee.Reducer.mean(), **grid).getInfo()
+        if any(stats.get(b) is None for b in ("delta_ndvi", "delta_ndwi", "delta_ndbi")):
+            return {"status": "no_data", "error": "No common valid pixels across the two periods."}
+        ndvi_change, ndwi_change, ndbi_change = (stats[b] for b in ("delta_ndvi", "delta_ndwi", "delta_ndbi"))
+        baseline_indices = {b: round(stats[b + "_baseline"], 4) for b in ("ndvi", "ndwi", "ndbi")}
+        target_indices = {b: round(stats[b + "_target"], 4) for b in baseline_indices}
 
-        ndvi_change = mean_stats.get("delta_ndvi", 0) or 0
-        ndwi_change = mean_stats.get("delta_ndwi", 0) or 0
-        ndbi_change = mean_stats.get("delta_ndbi", 0) or 0
-
-        baseline_indices = {
-            "ndvi": round(mean_stats.get("ndvi_baseline", 0) or 0, 4),
-            "ndwi": round(mean_stats.get("ndwi_baseline", 0) or 0, 4),
-            "ndbi": round(mean_stats.get("ndbi_baseline", 0) or 0, 4),
-        }
-        target_indices = {
-            "ndvi": round(mean_stats.get("ndvi_target", 0) or 0, 4),
-            "ndwi": round(mean_stats.get("ndwi_target", 0) or 0, 4),
-            "ndbi": round(mean_stats.get("ndbi_target", 0) or 0, 4),
-        }
-
-        # ── Step 4: Pixel-level change mask ──
-        # Significant change: |ΔNDVI| > 0.15 OR |ΔNDBI| > 0.10
-        ndvi_sig = delta_ndvi.abs().gt(0.15)
-        ndbi_sig = delta_ndbi.abs().gt(0.10)
-        change_mask = ndvi_sig.Or(ndbi_sig).selfMask()
-
-        # ── Step 5: Morphological cleanup ──
-        # Erosion (shrink) then dilation (grow) to remove salt-and-pepper noise
+        flags = delta_ndvi.abs().gt(0.15).Or(delta_ndbi.abs().gt(0.10)).Or(delta_ndwi.abs().gt(0.15))
         kernel = ee.Kernel.circle(radius=30, units="meters")
-        cleaned_mask = change_mask.focal_min(kernel=kernel).focal_max(kernel=kernel).selfMask()
-
-        # ── Step 6: Vectorize into real GeoJSON polygons ──
-        change_polygons_geojson = {"type": "FeatureCollection", "features": []}
-
-        try:
-            vectors = cleaned_mask.reduceToVectors(
-                geometry=aoi,
-                scale=20,
-                geometryType="polygon",
-                eightConnected=True,
-                maxPixels=1e8,
-                bestEffort=True,
-            )
-
-            # Limit to top 50 polygons by area to avoid excessive output
-            vector_count = vectors.size().getInfo()
-
-            if vector_count > 0:
-                # Get features as GeoJSON
-                features_list = vectors.limit(50).getInfo().get("features", [])
-
-                # Tag each polygon with its dominant change type
-                enriched_features = []
-                for feat in features_list:
-                    geom = feat.get("geometry", {})
-                    props = feat.get("properties", {})
-
-                    # Determine change type from the delta values at this location
-                    change_type = "land_cover_change"
-                    if ndvi_change < -0.05 and ndbi_change > 0.03:
-                        change_type = "vegetation_to_built_up"
-                    elif ndvi_change > 0.05:
-                        change_type = "vegetation_regrowth"
-                    elif ndbi_change > 0.05:
-                        change_type = "new_construction"
-                    elif ndwi_change > 0.05:
-                        change_type = "water_expansion"
-                    elif ndwi_change < -0.05:
-                        change_type = "water_recession"
-
-                    enriched_features.append({
-                        "type": "Feature",
-                        "geometry": geom,
-                        "properties": {
-                            "change_type": change_type,
-                            "delta_ndvi": round(ndvi_change, 4),
-                            "delta_ndbi": round(ndbi_change, 4),
-                            "delta_ndwi": round(ndwi_change, 4),
-                            "source": "ee.Image.reduceToVectors",
-                            "pixel_scale_m": 20,
-                        },
-                    })
-
-                change_polygons_geojson = {
-                    "type": "FeatureCollection",
-                    "features": enriched_features,
-                }
-
-        except Exception as vec_err:
-            # Vectorization may fail on very small AOIs or no-change regions —
-            # this is expected and not an error in the analysis itself
-            change_polygons_geojson["vectorization_note"] = str(vec_err)
+        mask = flags.unmask(0).focal_min(kernel=kernel).focal_max(kernel=kernel).updateMask(valid).toInt()
+        pixel_area = ee.Image.pixelArea()
+        areas = (pixel_area.rename("aoi").addBands(pixel_area.updateMask(valid).rename("valid"))
+                 .addBands(pixel_area.multiply(mask).rename("changed"))
+                 .reduceRegion(ee.Reducer.sum(), **grid).getInfo())
+        if not areas.get("valid") or areas.get("changed") is None:
+            return {"status": "no_data", "error": "No common valid area for this comparison."}
+        # Segment statistics describe each polygon independently. Raster areas use every pixel.
+        change_polygons_geojson = None
+        vector_count = None
+        if areas["changed"] == 0:
+            change_polygons_geojson = {"type": "FeatureCollection", "features": []}
+            vector_count = 0
+        else:
+            try:
+                vectors = mask.selfMask().addBands(deltas).reduceToVectors(
+                    reducer=ee.Reducer.mean(), geometryType="polygon", eightConnected=True, **grid)
+                vectors = vectors.map(lambda f: ee.Feature(f).set("area_sq_km", ee.Feature(f).geometry().area(1).divide(1e6)))
+                features = vectors.sort("area_sq_km", False).limit(50).getInfo()["features"]
+                for feature in features:
+                    feature["properties"]["change_type"] = "spectral_change"
+                change_polygons_geojson = {"type": "FeatureCollection", "features": features}
+                vector_count = vectors.size().getInfo()
+            except ee.EEException:
+                pass  # The measured raster area is still available.
+        area_metrics = {"total_changed_area_sq_km": areas["changed"] / 1e6,
+                        "valid_area_sq_km": areas["valid"] / 1e6,
+                        "valid_coverage_percentage": 100 * areas["valid"] / areas["aoi"],
+                        "total_change_percentage": 100 * areas["changed"] / areas["valid"]}
 
         return {
             "status": "success",
@@ -459,17 +351,21 @@ def get_bitemporal_indices(
             "baseline": baseline_indices,
             "target": target_indices,
             "change_polygons": change_polygons_geojson,
-            "polygon_count": len(change_polygons_geojson.get("features", [])),
+            "polygon_count": vector_count,
+            "area_metrics": area_metrics,
             "provenance": {
                 "sensor": "Sentinel-2 L2A (COPERNICUS/S2_SR_HARMONIZED)",
                 "baseline_scenes": count_a,
                 "target_scenes": count_b,
-                "baseline_mean_cloud_pct": round(cloud_a, 2) if cloud_a else None,
-                "target_mean_cloud_pct": round(cloud_b, 2) if cloud_b else None,
+                "baseline_mean_cloud_pct": round(cloud_a, 2) if cloud_a is not None else None,
+                "target_mean_cloud_pct": round(cloud_b, 2) if cloud_b is not None else None,
                 "composite_method": "median",
                 "processing_level": "L2A (BOA Reflectance)",
                 "change_threshold_ndvi": 0.15,
                 "change_threshold_ndbi": 0.10,
+                "change_threshold_ndwi": 0.15,
+                "vector_display_limit": 50,
+                "vectorization_status": "available" if change_polygons_geojson is not None else "unavailable",
                 "morphological_cleanup": "erosion(30m) + dilation(30m)",
                 "vectorization_scale_m": 20,
             },
@@ -477,8 +373,8 @@ def get_bitemporal_indices(
             "source": "Google Earth Engine — Sentinel-2 L2A Pixel-Level Bi-Temporal",
         }
 
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+    except Exception:
+        return {"status": "error", "error": "Earth Engine could not complete this operation."}
 
 
 def get_ee_tile_url(
@@ -525,7 +421,7 @@ def get_ee_tile_url(
             s1 = (
                 ee.ImageCollection("COPERNICUS/S1_GRD")
                 .filterBounds(aoi)
-                .filterDate(f"{year}-01-01", f"{year}-12-31")
+                .filterDate(f"{year}-01-01", f"{year + 1}-01-01")
                 .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
                 .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
                 .filter(ee.Filter.eq("instrumentMode", "IW"))
@@ -542,7 +438,7 @@ def get_ee_tile_url(
             return {"status": "error", "error": f"Unknown layer type: {layer_type}"}
 
         # Generate tile URL
-        map_id = image.getMapId(vis_params)
+        map_id = image.clip(aoi).getMapId(vis_params)
         tile_url = map_id["tile_fetcher"].url_format
 
         return {
@@ -553,8 +449,8 @@ def get_ee_tile_url(
             "vis_params": vis_params,
         }
 
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+    except Exception:
+        return {"status": "error", "error": "Earth Engine could not complete this operation."}
 
 
 def get_enhanced_indices(
@@ -579,50 +475,10 @@ def get_enhanced_indices(
         if composite is None:
             return {"status": "no_data", "scene_count": 0}
 
-        bands = ["B2", "B3", "B4", "B8", "B11", "B12"]
-        stats = composite.select(bands).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=aoi, scale=10, maxPixels=1e8
-        ).getInfo()
+        return _index_stats(composite, aoi, year, count, mean_cloud, enhanced=True)
 
-        b2 = stats.get("B2", 0)
-        b3 = stats.get("B3", 0)
-        b4 = stats.get("B4", 0)
-        b8 = stats.get("B8", 0)
-        b11 = stats.get("B11", 0)
-        b12 = stats.get("B12", 0)
-
-        # Standard indices
-        ndvi = (b8 - b4) / (b8 + b4) if (b8 + b4) > 0 else 0
-        ndwi = (b3 - b8) / (b3 + b8) if (b3 + b8) > 0 else 0
-        ndbi = (b11 - b8) / (b11 + b8) if (b11 + b8) > 0 else 0
-
-        # Enhanced indices
-        evi = 2.5 * ((b8 - b4) / (b8 + 6 * b4 - 7.5 * b2 + 1)) if (b8 + 6 * b4 - 7.5 * b2 + 1) != 0 else 0
-        savi = ((b8 - b4) / (b8 + b4 + 0.5)) * 1.5 if (b8 + b4 + 0.5) > 0 else 0
-        ndmi = (b8 - b11) / (b8 + b11) if (b8 + b11) > 0 else 0
-        nbr = (b8 - b12) / (b8 + b12) if (b8 + b12) > 0 else 0
-        mndwi = (b3 - b11) / (b3 + b11) if (b3 + b11) > 0 else 0
-
-        return {
-            "status": "success",
-            "year": year,
-            "scene_count": count,
-            "indices": {
-                "ndvi": round(ndvi, 4),
-                "ndwi": round(ndwi, 4),
-                "ndbi": round(ndbi, 4),
-                "evi": round(evi, 4),
-                "savi": round(savi, 4),
-                "ndmi": round(ndmi, 4),
-                "nbr": round(nbr, 4),
-                "mndwi": round(mndwi, 4),
-            },
-            "mean_cloud_pct": round(mean_cloud, 2) if mean_cloud else None,
-            "data_quality": "real_multispectral",
-        }
-
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+    except Exception:
+        return {"status": "error", "error": "Earth Engine could not complete this operation."}
 
 
 def get_pixel_spectrum(
@@ -631,8 +487,8 @@ def get_pixel_spectrum(
     """
     Extracts the spectral signature at a single coordinate point.
 
-    Returns surface reflectance (BOA, scaled 0-1) across all 13 Sentinel-2 bands.
-    Bands are resampled to 10m via bilinear interpolation for consistent output.
+    Returns surface reflectance (BOA, scaled 0-1) across 12 Sentinel-2 L2A reflectance bands.
+    Bands are resampled to 10m using nearest-neighbor sampling for consistent output.
     Native resolution per band is recorded in the response.
 
     Parameters:
@@ -660,7 +516,6 @@ def get_pixel_spectrum(
 
     try:
         point = ee.Geometry.Point([lon, lat])
-        buffer_10m = point.buffer(10)  # Single pixel at 10m
 
         # Find closest cloud-free image to mid-year
         mid_date = f"{year}-07-01"
@@ -681,7 +536,7 @@ def get_pixel_spectrum(
             s2 = (
                 ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
                 .filterBounds(point)
-                .filterDate(f"{year}-01-01", f"{year}-12-31")
+                .filterDate(f"{year}-01-01", f"{year + 1}-01-01")
                 .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 20))
                 .sort("CLOUDY_PIXEL_PERCENTAGE")
             )
@@ -699,36 +554,24 @@ def get_pixel_spectrum(
         img_info = best_image.getInfo()
         img_id = img_info.get("id", "unknown")
         img_props = img_info.get("properties", {})
-        acquisition_date = img_props.get("DATATAKE_IDENTIFIER", "unknown")
+        acquisition_date = ee.Date(img_props["system:time_start"]).format("YYYY-MM-dd").getInfo()
         cloud_pct = img_props.get("CLOUDY_PIXEL_PERCENTAGE", None)
         spacecraft = img_props.get("SPACECRAFT_NAME", "unknown")
 
         # Apply cloud mask and scale
         masked = _mask_s2_clouds(best_image)
 
-        # Check if the target pixel is cloud-masked
-        qa_val = best_image.select("QA60").reduceRegion(
-            reducer=ee.Reducer.first(), geometry=buffer_10m, scale=10
-        ).getInfo()
-        qa60 = qa_val.get("QA60", 0)
-        is_cloud_masked = (qa60 & (1 << 10)) != 0 or (qa60 & (1 << 11)) != 0
-
-        if is_cloud_masked:
-            return {
-                "status": "cloud_masked",
-                "reason": "Target pixel is obscured by cloud or cirrus in the best available image.",
-                "image_id": img_id,
-                "cloud_pct": cloud_pct,
-            }
-
         # Extract band values at this pixel (resampled to 10m)
         band_names = list(BAND_INFO.keys())
         pixel_values = masked.select(band_names).reduceRegion(
             reducer=ee.Reducer.first(),
-            geometry=buffer_10m,
+            geometry=point,
             scale=10,
             maxPixels=1e6,
         ).getInfo()
+
+        if not any(v is not None for v in pixel_values.values()):
+            return {"status": "no_data", "error": "No valid reflectance at the selected pixel."}
 
         # Build response
         spectral_curve = []
@@ -750,11 +593,11 @@ def get_pixel_spectrum(
             "image_id": img_id,
             "spacecraft": spacecraft,
             "acquisition_date": acquisition_date,
-            "cloud_pct": round(cloud_pct, 2) if cloud_pct else None,
+            "cloud_pct": round(cloud_pct, 2) if cloud_pct is not None else None,
             "scaling": "BOA reflectance (0-1), divided by 10000",
-            "resampling_method": "bilinear (EE default for 20m/60m bands at 10m scale)",
+            "resampling_method": "nearest neighbor on the 10 m sampling grid",
             "spectral_curve": spectral_curve,
         }
 
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+    except Exception:
+        return {"status": "error", "error": "Earth Engine could not complete this operation."}

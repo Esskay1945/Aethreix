@@ -8,30 +8,16 @@ export default function ChatMessage({ message }) {
   const renderText = (text) => {
     if (!text) return null;
 
-    return text.split('\n').map((line, i) => {
-      // Bold
-      let processed = line.replace(
-        /\*\*(.*?)\*\*/g,
-        '<strong>$1</strong>'
-      );
-      // Inline code
-      processed = processed.replace(
-        /`(.*?)`/g,
-        '<code style="background:rgba(255,255,255,0.06);padding:1px 4px;border-radius:3px;font-family:var(--font-mono);font-size:12px">$1</code>'
-      );
-
-      // Bullet points
-      if (processed.startsWith('- ')) {
-        processed = '• ' + processed.slice(2);
-      }
-
-      return (
-        <span key={i}>
-          <span dangerouslySetInnerHTML={{ __html: processed }} />
-          {i < text.split('\n').length - 1 && <br />}
-        </span>
-      );
-    });
+    return text.split('\n').map((line, i) => (
+      <React.Fragment key={i}>
+        {i > 0 && <br />}
+        {line.replace(/^- /, '• ').split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, j) => {
+          if (part.startsWith('**') && part.endsWith('**')) return <strong key={j}>{part.slice(2, -2)}</strong>;
+          if (part.startsWith('`') && part.endsWith('`')) return <code key={j}>{part.slice(1, -1)}</code>;
+          return part;
+        })}
+      </React.Fragment>
+    ));
   };
 
   return (

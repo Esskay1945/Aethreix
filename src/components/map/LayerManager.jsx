@@ -18,24 +18,16 @@ export default function LayerManager() {
   const contextLayers = [
     { id: 'roads', label: 'Roads & Highways', icon: '🛣️' },
     { id: 'labels', label: 'Place Labels', icon: '🏷️' },
-    { id: 'boundaries', label: 'Admin Boundaries', icon: '📐' },
-    { id: 'transit', label: 'Transit Lines', icon: '🚇' },
-    { id: 'traffic', label: 'Traffic', icon: '🚗' },
-    { id: 'buildings', label: '3D Buildings', icon: '🏢' },
   ];
 
   const analysisLayerList = [
     { id: 'ndvi', label: 'NDVI (Vegetation)', icon: '🌿', color: '#4caf50' },
     { id: 'ndwi', label: 'NDWI (Water)', icon: '💧', color: '#2196f3' },
     { id: 'ndbi', label: 'NDBI (Built-up)', icon: '🏗️', color: '#ff5722' },
-    { id: 'change', label: 'Change Detection', icon: '🔄', color: '#ff9800' },
-    { id: 'water', label: 'Water Mask', icon: '🌊', color: '#0288d1' },
-    { id: 'vegetation', label: 'Vegetation Mask', icon: '🌳', color: '#388e3c' },
-    { id: 'builtup', label: 'Built-up Mask', icon: '🏙️', color: '#e64a19' },
     { id: 'sar', label: 'SAR Backscatter', icon: '📡', color: '#9c27b0' },
-    { id: 'evidence', label: 'Evidence Polygons', icon: '🔍', color: '#00e5ff' },
   ];
 
+  const { showChangeMask, activeChangeMaskGeoJSON } = state;
   return (
     <div className="layer-manager">
       {/* Base Map Selector */}
@@ -82,6 +74,10 @@ export default function LayerManager() {
       {/* Analysis Overlays */}
       <div className="layer-section">
         <div className="layer-section-title">Analysis Overlays</div>
+        {activeChangeMaskGeoJSON && <label className="layer-toggle">
+          <input type="checkbox" checked={showChangeMask} onChange={() => dispatch({ type: 'TOGGLE_CHANGE_MASK' })} />
+          Change polygons
+        </label>}
         {analysisLayerList.map((layer) => (
           <div key={layer.id} className="layer-item">
             <label className="layer-toggle">

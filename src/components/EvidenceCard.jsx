@@ -8,7 +8,7 @@ export default function EvidenceCard({ evidence }) {
 
   if (!evidence) return null;
 
-  const confidence = evidence.confidence || 85;
+  const confidence = evidence.confidence;
   const confidenceLevel =
     confidence >= 85 ? 'high' : confidence >= 60 ? 'medium' : 'low';
 
@@ -50,9 +50,9 @@ export default function EvidenceCard({ evidence }) {
       )}
 
       {/* Calibrated Confidence Bar */}
-      <div className="confidence-bar-container">
+      {Number.isFinite(confidence) && <div className="confidence-bar-container">
         <div className="confidence-label">
-          <span>Calibrated Multi-Sensor Confidence</span>
+          <span>Evidence quality (heuristic)</span>
           <span style={{ color: confidenceColor, fontWeight: '700' }}>{confidence}%</span>
         </div>
         <div className="confidence-bar">
@@ -63,6 +63,7 @@ export default function EvidenceCard({ evidence }) {
         </div>
       </div>
 
+      }
       {/* Quantitative Change Metrics Pill Grid */}
       {metrics && (
         <div className="evidence-metrics-grid">
@@ -207,7 +208,7 @@ export default function EvidenceCard({ evidence }) {
             ))}
           </div>
           <div className="audit-footer">
-            <span>Calibrated Confidence: <strong>{audit.calibrated_confidence}%</strong></span>
+            <span>Evidence quality: <strong>{audit.evidence_quality_score}%</strong></span>
             <span>Abstained: <strong>{audit.abstained ? 'YES' : 'NO'}</strong></span>
           </div>
         </div>

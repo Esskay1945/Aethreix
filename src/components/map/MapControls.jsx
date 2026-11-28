@@ -112,7 +112,8 @@ export default function MapControls() {
                 payload: drawingMode === tool.id ? null : tool.id,
               });
             }}
-            title={tool.label}
+            title={mapEngine === 'cesium' ? 'Switch to 2D to draw or measure' : tool.label}
+            disabled={mapEngine === 'cesium'}
           >
             <span style={{ fontSize: '14px' }}>{tool.icon}</span>
           </button>
@@ -134,7 +135,8 @@ export default function MapControls() {
                 payload: drawingMode === tool.id ? null : tool.id,
               });
             }}
-            title={tool.label}
+            title={mapEngine === 'cesium' ? 'Switch to 2D to draw or measure' : tool.label}
+            disabled={mapEngine === 'cesium'}
           >
             <span style={{ fontSize: '14px' }}>{tool.icon}</span>
           </button>

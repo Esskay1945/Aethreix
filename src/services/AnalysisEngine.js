@@ -5,8 +5,9 @@
  * If the backend is unavailable, it returns an honest error.
  */
 
-const ORBITAL_BACKEND_URL = "http://127.0.0.1:8000/api/orbital/query";
-const ORBITAL_MISSION_URL = "http://127.0.0.1:8000/api/mission";
+import { apiFetch } from "./api.js";
+const ORBITAL_BACKEND_URL = "/api/orbital/query";
+const ORBITAL_MISSION_URL = "/api/mission";
 
 /**
  * Run analysis via the ORBITAL backend.
@@ -16,7 +17,7 @@ export async function runAnalysis(query, context) {
   const { location, selectedYear, aoi } = context;
 
   try {
-    const resp = await fetch(ORBITAL_BACKEND_URL, {
+    const resp = await apiFetch(ORBITAL_BACKEND_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -51,7 +52,7 @@ export async function runAnalysis(query, context) {
           confidence: data.confidence,
           abstained: data.abstained,
           sources: data.spectral_sources || [],
-          fusionUsed: !!data.sar_verification,
+          fusionUsed: data.sar_verification?.status === "success" && data.optical_findings?.data_quality === "real_multispectral",
           geojson_mask: data.geojson_mask,
           metrics: data.quantitative_metrics,
           transitions: data.transitions,
@@ -80,7 +81,7 @@ export async function runAnalysis(query, context) {
  */
 export async function createMission(query, aoi, location, preferences = {}) {
   try {
-    const resp = await fetch(ORBITAL_MISSION_URL, {
+    const resp = await apiFetch(ORBITAL_MISSION_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -110,7 +111,7 @@ export async function createMission(query, aoi, location, preferences = {}) {
  */
 export async function getMissionStatus(missionId) {
   try {
-    const resp = await fetch(`${ORBITAL_MISSION_URL}/${missionId}`, {
+    const resp = await apiFetch(`${ORBITAL_MISSION_URL}/${missionId}`, {
       signal: AbortSignal.timeout(5000),
     });
     if (resp.ok) return await resp.json();

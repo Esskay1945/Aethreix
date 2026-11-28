@@ -1,3 +1,4 @@
+import { apiFetch } from '../../services/api.js';
 import React, { useState } from 'react';
 import { useAthreix } from '../../context/AthreixContext.jsx';
 
@@ -22,14 +23,14 @@ export default function AnomalyScanner() {
     setAnomalies(null);
 
     try {
-      const resp = await fetch('http://127.0.0.1:8000/api/ee/enhanced-indices', {
+      const resp = await apiFetch('/api/ee/enhanced-indices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           lat: location.lat,
           lon: location.lon,
           year: selectedYear,
-          buffer_m: 5000,
+          buffer_m: 5000, aoi: state.aoi.geometry,
         }),
       });
 
@@ -51,16 +52,7 @@ export default function AnomalyScanner() {
   };
 
   const handleAnomalyClick = (anomaly) => {
-    dispatch({ type: 'OPEN_CHAT' });
-    dispatch({
-      type: 'ADD_MESSAGE',
-      payload: {
-        id: Date.now(),
-        role: 'user',
-        text: `Investigate this anomaly: ${anomaly.description} at ${location.name || `${location.lat.toFixed(4)}°N, ${location.lon.toFixed(4)}°E`}`,
-        timestamp: new Date(),
-      },
-    });
+    dispatch({ type: 'QUEUE_QUERY', payload: { text: `Analyze the spectral pattern: ${anomaly.description}` } });
   };
 
   return (
@@ -83,7 +75,7 @@ export default function AnomalyScanner() {
           </div>
 
           <div className="anomaly-description">
-            Scans the current area for unusual spectral patterns — vegetation loss, new construction, water changes.
+            Flags single-year spectral values using fixed thresholds. Compare two years to investigate change.
           </div>
 
           <button
@@ -112,7 +104,7 @@ export default function AnomalyScanner() {
                 <div key={idx} className="anomaly-item" onClick={() => handleAnomalyClick(anomaly)}>
                   <div className="anomaly-item-header">
                     <span className="anomaly-severity" style={{ color: anomaly.color }}>
-                      {anomaly.icon} {anomaly.severity}%
+                      {anomaly.icon}
                     </span>
                     <span className="anomaly-type">{anomaly.type}</span>
                   </div>
@@ -137,41 +129,41 @@ function classifyAnomalies(indices, year) {
 
   if (indices.ndvi != null && indices.ndvi < 0.15) {
     anomalies.push({
-      type: 'Vegetation Loss',
+      type: 'Low vegetation index',
       icon: '🌿',
       severity: Math.round(Math.max(60, 95 - indices.ndvi * 200)),
       color: '#ff5252',
-      description: `Very low vegetation index (NDVI: ${indices.ndvi.toFixed(4)}). Possible deforestation, clearing, or drought.`,
+      description: `Very low vegetation index (NDVI: ${indices.ndvi.toFixed(4)}). Single-year measurement.`,
     });
   }
 
   if (indices.ndbi != null && indices.ndbi > 0.1) {
     anomalies.push({
-      type: 'Urban Expansion',
+      type: 'High built-up index',
       icon: '🏗️',
       severity: Math.round(Math.min(95, 60 + indices.ndbi * 200)),
       color: '#ff9800',
-      description: `High built-up index (NDBI: ${indices.ndbi.toFixed(4)}). Active construction or recent urbanization.`,
+      description: `High built-up index (NDBI: ${indices.ndbi.toFixed(4)}). Single-year measurement.`,
     });
   }
 
   if (indices.ndwi != null && indices.ndwi > 0.2) {
     anomalies.push({
-      type: 'Water Anomaly',
+      type: 'High water index',
       icon: '🌊',
       severity: Math.round(Math.min(90, 50 + indices.ndwi * 150)),
       color: '#2196f3',
-      description: `Elevated water index (NDWI: ${indices.ndwi.toFixed(4)}). Possible flooding or new water body.`,
+      description: `Elevated water index (NDWI: ${indices.ndwi.toFixed(4)}). Single-year measurement.`,
     });
   }
 
   if (indices.nbr != null && indices.nbr < -0.1) {
     anomalies.push({
-      type: 'Burn Scar',
+      type: 'Low burn ratio',
       icon: '🔥',
       severity: Math.round(Math.min(95, 70 + Math.abs(indices.nbr) * 100)),
       color: '#e64a19',
-      description: `Negative burn ratio (NBR: ${indices.nbr.toFixed(4)}). Possible fire damage or burn scar.`,
+      description: `Negative burn ratio (NBR: ${indices.nbr.toFixed(4)}). Single-year measurement.`,
     });
   }
 
@@ -181,7 +173,7 @@ function classifyAnomalies(indices, year) {
       icon: '✅',
       severity: 5,
       color: '#69f0ae',
-      description: 'No significant anomalies detected. Spectral patterns are within normal ranges.',
+      description: 'None of the spectral thresholds were crossed.',
     });
   }
 

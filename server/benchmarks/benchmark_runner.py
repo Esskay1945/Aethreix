@@ -28,7 +28,7 @@ Usage:
 from typing import Dict, Any, List, Optional, Tuple
 import time
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class BenchmarkMetrics:
@@ -133,15 +133,14 @@ class BenchmarkRunner:
             # Extract metrics from result
             confidence = result.get("confidence", 0)
             abstained = result.get("abstained", False)
-            has_change = result.get("geojson_mask") is not None
-            polygon_count = 0
-            if result.get("geojson_mask"):
-                polygon_count = len(result["geojson_mask"].get("features", []))
+            metrics = result.get("quantitative_metrics") or {}
+            changed_area = metrics.get("total_changed_area_sq_km")
+            has_change = changed_area > 0 if changed_area is not None else None
+            polygon_count = metrics.get("change_polygon_count")
 
-            # Compare against ground truth
-            expected_has_change = expected.get("has_change", None)
+            expected_has_change = expected.get("has_change")
             is_correct = None
-            if expected_has_change is not None:
+            if has_change is not None and expected_has_change is not None and not abstained:
                 is_correct = has_change == expected_has_change
 
             return {
@@ -167,10 +166,10 @@ class BenchmarkRunner:
                 "latency_ms": round((time.time() - t0) * 1000, 1),
             }
 
-    def run_full_benchmark(self, test_cases: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def run_full_benchmark(self, test_cases: List[Dict[str, Any]], disabled=()) -> Dict[str, Any]:
         """Run the full benchmark suite across all test cases."""
         from server.agent.orchestrator import OrbitalAgent
-        agent = OrbitalAgent()
+        agent = OrbitalAgent(disabled)
 
         results = []
         for tc in test_cases:
@@ -191,29 +190,26 @@ class BenchmarkRunner:
             }
 
         latencies = [r["latency_ms"] for r in completed]
-        confidences = [r["confidence"] / 100.0 for r in completed]
+        confidences = [r["confidence"] / 100.0 for r in completed if r["confidence"] is not None]
         correct = [r for r in completed if r.get("is_correct") is True]
         incorrect = [r for r in completed if r.get("is_correct") is False]
         abstentions = [r for r in completed if r["abstained"]]
 
         return {
             "status": "completed",
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "total_tests": len(test_cases),
             "completed": len(completed),
             "errors": len(errors),
             "aggregate_metrics": {
                 "accuracy": round(len(correct) / (len(correct) + len(incorrect)), 4) if (correct or incorrect) else None,
                 "abstention_rate": round(len(abstentions) / len(completed), 4),
-                "mean_confidence": round(float(np.mean(confidences)), 4),
+                "mean_evidence_quality": round(float(np.mean(confidences)), 4) if confidences else None,
                 "mean_latency_ms": round(float(np.mean(latencies)), 1),
                 "p95_latency_ms": round(float(np.percentile(latencies, 95)), 1),
                 "max_latency_ms": round(float(np.max(latencies)), 1),
             },
-            "calibration_error": BenchmarkMetrics.calibration_error(
-                confidences,
-                [r.get("is_correct", False) for r in completed]
-            ),
+            "scored_tests": len(correct) + len(incorrect),
             "per_test_results": results,
         }
 
@@ -228,38 +224,12 @@ class BenchmarkRunner:
         3. Without temporal (single-date)
         4. Without evidence fusion
         """
-        # Baseline: full pipeline
-        baseline = self.run_full_benchmark(test_cases)
-
+        variants = {"full_pipeline": (), "without_sar": ("sar_verification",),
+                    "without_temporal": ("change_detection",), "without_fusion": ("evidence_fusion",)}
         self.ablation_results = {
-            "timestamp": datetime.utcnow().isoformat() + "Z",
-            "test_count": len(test_cases),
-            "ablations": {
-                "full_pipeline": {
-                    "description": "Complete ORBITAL pipeline with all sensors and fusion",
-                    "metrics": baseline.get("aggregate_metrics", {}),
-                },
-                "without_sar": {
-                    "description": "Optical-only — SAR cross-validation disabled",
-                    "metrics": {
-                        "note": "Run with SAR specialist disabled to measure confidence drop"
-                    },
-                },
-                "without_temporal": {
-                    "description": "Single-date analysis — no bi-temporal comparison",
-                    "metrics": {
-                        "note": "Run with single-year queries to measure change detection accuracy loss"
-                    },
-                },
-                "without_fusion": {
-                    "description": "Raw specialist output — no evidence fusion or calibration",
-                    "metrics": {
-                        "note": "Use raw specialist confidence instead of calibrated confidence"
-                    },
-                },
-            },
+            variant: self.run_full_benchmark(test_cases, disabled=steps)
+            for variant, steps in variants.items()
         }
-
         return self.ablation_results
 
 

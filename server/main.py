@@ -3,19 +3,40 @@ ORBITAL FastAPI Backend Server
 Entrypoint for the Agentic Multimodal Earth Observation Intelligence Platform.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any, List
+from pydantic import BaseModel, Field, field_validator
+from typing import Literal, Annotated
+from datetime import date
+from contextlib import asynccontextmanager
+from pathlib import Path
+import asyncio
+import time
+from server.missions import MissionStore
+from server.access import protect_requests
+from server.config import GROQ_API_KEY
+from typing import Optional, Dict, Any
 import uvicorn
 import os
 
 from server.agent.orchestrator import OrbitalAgent
-from server.models.change_detector import run_bitemporal_change_detection
+from fastapi.responses import StreamingResponse
+from server.data.stac_pipeline import query_stac_scenes, CatalogUnavailable
+from fastapi.staticfiles import StaticFiles
 from server.services.location import resolve_location, reverse_geocode
 from server.services.earth_engine import check_earth_engine_status
 
+@asynccontextmanager
+async def lifespan(app):
+    path = Path(os.getenv("MISSION_DB", "var/missions.sqlite3"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    app.state.missions = MissionStore(str(path))
+    yield
+    app.state.missions.pool.shutdown(wait=True)
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="ORBITAL — Agentic Multimodal Intelligence for Earth Observation",
     description="Backend API for SIH26167 SatQuery AI: Optical, SAR, and Bi-Temporal Analysis",
     version="2.0.0"
@@ -24,11 +45,13 @@ app = FastAPI(
 # Enable CORS for the Aethreix React frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()],
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
 )
+
+app.middleware("http")(protect_requests)
 
 agent = OrbitalAgent()
 
@@ -37,61 +60,102 @@ agent = OrbitalAgent()
 # REQUEST MODELS
 # ═══════════════════════════════════════════════════════════════════════════
 
-class QueryRequest(BaseModel):
-    query: str
-    location: Dict[str, Any] = Field(..., description="Contains lat, lon, name, cameraAlt")
-    selectedYear: Optional[int] = 2024
-    aoi: Optional[Dict[str, Any]] = None  # GeoJSON geometry for AOI
-    image_base64: Optional[str] = None
+Year = Annotated[int, Field(ge=2000, le=date.today().year)]
+Latitude = Annotated[float, Field(ge=-90, le=90)]
+Longitude = Annotated[float, Field(ge=-180, le=180)]
+QueryText = Annotated[str, Field(min_length=1, max_length=4000)]
 
 
-class ChangeRequest(BaseModel):
-    latitude: float
-    longitude: float
-    year_baseline: int = 2020
-    year_target: int = 2026
-    radius_km: Optional[float] = 3.5
-
-
-class MissionRequest(BaseModel):
-    query: str
-    location: Dict[str, Any]
+class AOIRequest(BaseModel):
     aoi: Optional[Dict[str, Any]] = None
-    preferences: Optional[Dict[str, Any]] = None
+
+    @field_validator("aoi")
+    @classmethod
+    def valid_geometry(cls, value):
+        if value is None:
+            return value
+        def point(p):
+            return (isinstance(p, list) and len(p) == 2 and
+                    all(type(n) in (int, float) for n in p) and
+                    -180 <= p[0] <= 180 and -90 <= p[1] <= 90)
+        def ring(r):
+            return isinstance(r, list) and 4 <= len(r) <= 5000 and all(point(p) for p in r) and r[0] == r[-1]
+        coords = value.get("coordinates")
+        kind = value.get("type")
+        if kind == "Point" and point(coords):
+            radius = value.get("radius")
+            if radius is None or (type(radius) in (int, float) and 0 < radius <= 100000):
+                return value
+        polygons = [coords] if kind == "Polygon" else coords if kind == "MultiPolygon" else None
+        if polygons and isinstance(polygons, list) and all(isinstance(p, list) and p and all(ring(r) for r in p) for p in polygons):
+            return {"type": kind, "coordinates": coords}
+        raise ValueError("Invalid area geometry.")
+
+
+class Location(BaseModel):
+    lat: Latitude
+    lon: Longitude
+    name: str = Field(default="Target", max_length=512)
+    cameraAlt: float = 5000
+
+
+class MissionRequest(AOIRequest):
+    query: QueryText
+    location: Location
+    selectedYear: Year = 2024
+
+
+class QueryRequest(MissionRequest):
+    image_base64: Optional[str] = Field(default=None, max_length=8_000_000)
+
+
+class ChangeRequest(AOIRequest):
+    latitude: Latitude
+    longitude: Longitude
+    year_baseline: Year = 2020
+    year_target: Year = Field(default_factory=lambda: date.today().year)
+    radius_km: float = Field(default=3.5, gt=0, le=100)
 
 
 class LocationRequest(BaseModel):
-    query: str
+    query: QueryText
 
 
 class ReverseGeocodeRequest(BaseModel):
-    lat: float
-    lon: float
+    lat: Latitude
+    lon: Longitude
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # HEALTH & STATUS
 # ═══════════════════════════════════════════════════════════════════════════
 
+@app.get("/health")
+def liveness():
+    return {"status": "online"}
+
+
 @app.get("/api/orbital/health")
 @app.get("/api/status")
-@app.get("/health")
 def health_check():
     ee_status = check_earth_engine_status()
     return {
-        "status": "online",
+        "status": "online" if ee_status["status"] == "connected" else "degraded",
         "system": "ORBITAL Agentic Engine v2.0",
         "specification": "SIH26167 SatQuery AI",
         "specialists_active": [
             "OpticalVQASpecialist",
-            "BiTemporalChangeSpecialist (CVA Differencing)",
+            "BiTemporalChangeSpecialist (Sentinel-2 spectral differencing)",
             "SARFusionSpecialist (Sentinel-1 VV/VH)",
             "VisualGeolocationSpecialist",
             "Copernicus_STAC_Pipeline"
         ],
         "earth_engine": ee_status,
-        "stac_endpoint": "https://catalogue.dataspace.copernicus.eu/stac",
-        "evidential_calibration": "ENABLED",
+        "stac_endpoint": "https://stac.dataspace.copernicus.eu/v1",
+        "evidence_score": "heuristic",
+        "groq_configured": bool(GROQ_API_KEY),
+        "object_detection": "unavailable",
+        "learned_change_model": "unavailable",
         "data_honesty": "No simulated data. All outputs are real or explicitly marked as unavailable.",
     }
 
@@ -108,19 +172,12 @@ def process_query(req: QueryRequest):
     evidence-grounded analysis + GeoJSON masks.
     """
     try:
-        context = {
-            "lat": req.location.get("lat", 19.3),
-            "lon": req.location.get("lon", 73.209),
-            "name": req.location.get("name", "Target Location"),
-            "cameraAlt": req.location.get("cameraAlt", 5000),
-            "selectedYear": req.selectedYear or 2024,
-            "image_base64": req.image_base64,
-            "aoi": req.aoi,
-        }
+        context = {**req.location.model_dump(), "selectedYear": req.selectedYear,
+                   "image_base64": req.image_base64, "aoi": req.aoi}
         result = agent.execute_pipeline(req.query, context)
         return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"ORBITAL Agent Execution Error: {str(e)}")
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid analysis request or date range.") from exc
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -133,22 +190,27 @@ def compute_change(req: ChangeRequest):
     Direct bi-temporal change detection endpoint:
     Returns quantitative land-cover change metrics and GeoJSON polygons.
     """
-    try:
-        result = run_bitemporal_change_detection(
-            lat=req.latitude,
-            lon=req.longitude,
-            year_a=req.year_baseline,
-            year_b=req.year_target,
-            radius_km=req.radius_km or 3.5
-        )
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Change Detection Error: {str(e)}")
+    if req.year_baseline >= req.year_target:
+        raise HTTPException(422, "Select two years in chronological order.")
+    return agent.change_specialist.execute("", {
+        "lat": req.latitude, "lon": req.longitude, "from_year": req.year_baseline,
+        "to_year": req.year_target, "buffer_m": int(req.radius_km * 1000), "aoi": req.aoi})
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # LOCATION SERVICES
 # ═══════════════════════════════════════════════════════════════════════════
+
+@app.get("/api/catalog/availability")
+def catalog_availability(lat: Latitude, lon: Longitude):
+    try:
+        catalog = query_stac_scenes(lat, lon, 2017, date.today().year, max_cloud_cover=100)
+    except CatalogUnavailable:
+        raise HTTPException(503, "Satellite catalogue unavailable.")
+    return {"truncated": catalog["truncated"],
+            "years_with_scenes": sorted({int(s["datetime"][:4]) for s in catalog["scenes"]
+                                       if s["datetime"][:4].isdigit()})}
+
 
 @app.post("/api/location/geocode")
 def geocode(req: LocationRequest):
@@ -181,69 +243,71 @@ from server.services.earth_engine import (
 )
 
 
-class EERequest(BaseModel):
-    lat: float
-    lon: float
-    year: int = 2024
-    buffer_m: int = 5000
+class EERequest(AOIRequest):
+    lat: Latitude
+    lon: Longitude
+    year: Year = 2024
+    buffer_m: int = Field(default=5000, gt=0, le=100000)
 
 
-class EEBitemporalRequest(BaseModel):
-    lat: float
-    lon: float
-    year_a: int = 2020
-    year_b: int = 2024
-    buffer_m: int = 5000
+class EEBitemporalRequest(AOIRequest):
+    lat: Latitude
+    lon: Longitude
+    year_a: Year = 2020
+    year_b: Year = 2024
+    buffer_m: int = Field(default=5000, gt=0, le=100000)
 
 
 @app.post("/api/ee/sentinel2")
 def ee_sentinel2(req: EERequest):
     """Get real Sentinel-2 multispectral composite and spectral indices."""
-    return get_sentinel2_composite(req.lat, req.lon, req.year, req.buffer_m)
+    return get_sentinel2_composite(req.lat, req.lon, req.year, req.buffer_m, req.aoi)
 
 
 @app.post("/api/ee/sentinel1")
 def ee_sentinel1(req: EERequest):
     """Get real Sentinel-1 SAR backscatter (VV/VH)."""
-    return get_sentinel1_sar(req.lat, req.lon, req.year, req.buffer_m)
+    return get_sentinel1_sar(req.lat, req.lon, req.year, req.buffer_m, req.aoi)
 
 
 @app.post("/api/ee/bitemporal")
 def ee_bitemporal(req: EEBitemporalRequest):
     """Get real bi-temporal spectral index comparison from Earth Engine."""
-    return get_bitemporal_indices(req.lat, req.lon, req.year_a, req.year_b, req.buffer_m)
+    if req.year_a >= req.year_b:
+        raise HTTPException(422, "Select two years in chronological order.")
+    return get_bitemporal_indices(req.lat, req.lon, req.year_a, req.year_b, req.buffer_m, req.aoi)
 
 
-class EETileRequest(BaseModel):
-    lat: float
-    lon: float
-    year: int = 2024
-    layer_type: str = "ndvi"  # ndvi | ndwi | ndbi | true_color | false_color | sar_vv | sar_vh
-    buffer_m: int = 10000
+class EETileRequest(AOIRequest):
+    lat: Latitude
+    lon: Longitude
+    year: Year = 2024
+    layer_type: Literal["ndvi", "ndwi", "ndbi", "true_color", "false_color", "sar_vv", "sar_vh"] = "ndvi"
+    buffer_m: int = Field(default=10000, gt=0, le=100000)
 
 
 @app.post("/api/ee/tiles")
 def ee_tiles(req: EETileRequest):
     """Get Earth Engine tile URL for rendering analysis layers on the map."""
-    return get_ee_tile_url(req.lat, req.lon, req.year, req.layer_type, req.buffer_m)
+    return get_ee_tile_url(req.lat, req.lon, req.year, req.layer_type, req.buffer_m, req.aoi)
 
 
 @app.post("/api/ee/enhanced-indices")
 def ee_enhanced(req: EERequest):
     """Get all 8 spectral indices (NDVI, NDWI, NDBI, EVI, SAVI, NDMI, NBR, MNDWI)."""
-    return get_enhanced_indices(req.lat, req.lon, req.year, req.buffer_m)
+    return get_enhanced_indices(req.lat, req.lon, req.year, req.buffer_m, req.aoi)
 
 
 class PixelSpectrumRequest(BaseModel):
-    lat: float
-    lon: float
-    year: int = 2024
-    date_window_days: int = 30
+    lat: Latitude
+    lon: Longitude
+    year: Year = 2024
+    date_window_days: int = Field(default=30, ge=1, le=183)
 
 
 @app.post("/api/ee/pixel-spectrum")
 def ee_pixel_spectrum(req: PixelSpectrumRequest):
-    """Get spectral signature at a single pixel across all 13 Sentinel-2 bands."""
+    """Get spectral signature at a single pixel across the 12 Sentinel-2 L2A reflectance bands."""
     return get_pixel_spectrum(req.lat, req.lon, req.year, req.date_window_days)
 
 
@@ -259,7 +323,7 @@ def run_benchmark():
     return runner.run_full_benchmark(SAMPLE_TEST_CASES)
 
 
-@app.get("/api/benchmark/ablation")
+@app.post("/api/benchmark/ablation")
 def run_ablation():
     """Run ablation experiments (full, without SAR, without temporal, etc.)."""
     from server.benchmarks.benchmark_runner import BenchmarkRunner, SAMPLE_TEST_CASES
@@ -271,198 +335,61 @@ def run_ablation():
 # MISSION SYSTEM — SSE Streaming Autonomous Agent
 # ═══════════════════════════════════════════════════════════════════════════
 
-from fastapi.responses import StreamingResponse
-import asyncio
-import json as json_lib
-import time as time_mod
-
-missions_store: Dict[str, Dict[str, Any]] = {}
-
-
 @app.post("/api/mission")
 def create_mission(req: MissionRequest):
-    """Create a new investigation mission."""
-    mission_id = f"mission_{int(time_mod.time() * 1000)}"
-    mission = {
-        "id": mission_id,
-        "query": req.query,
-        "location": req.location,
-        "aoi": req.aoi,
-        "status": "created",
-        "progress": 0,
-        "steps": [],
-        "results": None,
-        "created_at": time_mod.time(),
-    }
-    missions_store[mission_id] = mission
-    return mission
+    try:
+        return app.state.missions.create(req.model_dump(), agent)
+    except RuntimeError as exc:
+        raise HTTPException(429, "Mission queue is full. Try again later.") from exc
 
 
 @app.get("/api/mission/{mission_id}")
 def get_mission(mission_id: str):
-    """Get mission status and results."""
-    if mission_id not in missions_store:
-        raise HTTPException(status_code=404, detail="Mission not found")
-    return missions_store[mission_id]
+    mission = app.state.missions.get(mission_id)
+    if mission is None:
+        raise HTTPException(404, "Mission not found")
+    return mission
 
 
 @app.get("/api/mission/{mission_id}/stream")
-async def stream_mission(mission_id: str):
-    """
-    SSE endpoint: streams real-time mission progress events.
-    Each event is a JSON object with type, step name, status, and data.
-    The frontend connects via EventSource and receives live updates.
-    """
-    if mission_id not in missions_store:
-        raise HTTPException(status_code=404, detail="Mission not found")
+async def stream_mission(mission_id: str, request: Request):
+    await asyncio.to_thread(get_mission, mission_id)
+    try:
+        last = int(request.headers.get("last-event-id", "0"))
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid event cursor.") from exc
 
-    mission = missions_store[mission_id]
-
-    async def event_generator():
-        lat = mission["location"].get("lat", 19.3)
-        lon = mission["location"].get("lon", 73.209)
-        loc_name = mission["location"].get("name", "Target")
-        query = mission["query"]
-
-        def emit(event_type, data):
-            return f"event: {event_type}\ndata: {json_lib.dumps(data)}\n\n"
-
-        # Step 0: Mission started
-        mission["status"] = "running"
-        yield emit("mission_start", {
-            "mission_id": mission_id,
-            "query": query,
-            "location": loc_name,
-        })
-        await asyncio.sleep(0.1)
-
-        # Step 1: Intent Parsing
-        yield emit("step_start", {"step": "intent_parsing", "name": "Analyzing Query Intent", "progress": 5})
-        mission["progress"] = 5
-        plan = agent.parse_intent(query)
-        mission["steps"].append({"name": "Intent Parsing", "status": "done", "result": plan})
-        yield emit("step_done", {"step": "intent_parsing", "name": "Query Intent Analyzed", "progress": 10, "result": plan})
-        await asyncio.sleep(0.1)
-
-        # Step 2: STAC Discovery
-        yield emit("step_start", {"step": "stac_discovery", "name": "Searching Satellite Catalogs", "progress": 15})
-        mission["progress"] = 15
-        from server.data.stac_pipeline import query_stac_scenes
-        stac_scenes = query_stac_scenes(lat, lon, plan["from_year"], plan["to_year"])
-        stac_count = len(stac_scenes)
-        mission["steps"].append({"name": "STAC Discovery", "status": "done", "result": {"scenes": stac_count}})
-        yield emit("step_done", {"step": "stac_discovery", "name": f"Found {stac_count} Satellite Scenes", "progress": 25})
-        await asyncio.sleep(0.1)
-
-        # Step 3: Optical Analysis (Earth Engine)
-        yield emit("step_start", {"step": "optical_analysis", "name": "Running Multispectral Analysis", "progress": 30})
-        mission["progress"] = 30
-        selected_year = plan.get("to_year", 2024)
-        specialist_ctx = {
-            "lat": lat, "lon": lon, "name": loc_name,
-            "year": selected_year,
-            "from_year": plan["from_year"], "to_year": plan["to_year"],
-        }
-        optical_out = agent.optical_specialist.execute(query, specialist_ctx)
-        mission["steps"].append({"name": "Optical Analysis", "status": "done", "data_quality": optical_out.get("data_quality", "unknown")})
-        yield emit("step_done", {
-            "step": "optical_analysis",
-            "name": f"Multispectral Analysis Complete ({optical_out.get('data_quality', 'unknown')})",
-            "progress": 45,
-        })
-        await asyncio.sleep(0.1)
-
-        change_out = None
-        sar_out = None
-
-        # Step 4: Change Detection (if temporal query)
-        if plan["requires_multitemporal"]:
-            yield emit("step_start", {"step": "change_detection", "name": f"Bi-Temporal Change Detection ({plan['from_year']}-{plan['to_year']})", "progress": 50})
-            mission["progress"] = 50
-            change_out = agent.change_specialist.execute(query, specialist_ctx)
-            mission["steps"].append({"name": "Change Detection", "status": "done", "data_status": change_out.get("data_status")})
-            yield emit("step_done", {
-                "step": "change_detection",
-                "name": f"Change Detection Complete ({change_out.get('data_status', 'unknown')})",
-                "progress": 65,
-            })
-            await asyncio.sleep(0.1)
-
-        # Step 5: SAR Verification
-        if plan["requires_sar"]:
-            yield emit("step_start", {"step": "sar_verification", "name": "SAR Structural Cross-Validation", "progress": 70})
-            mission["progress"] = 70
-            sar_out = agent.sar_specialist.execute(optical_out, specialist_ctx)
-            mission["steps"].append({"name": "SAR Verification", "status": "done", "sar_status": sar_out.get("status")})
-            yield emit("step_done", {
-                "step": "sar_verification",
-                "name": f"SAR Verification: {sar_out.get('structural_verification', 'N/A')}",
-                "progress": 80,
-            })
-            await asyncio.sleep(0.1)
-
-        # Step 6: Evidence Fusion
-        yield emit("step_start", {"step": "evidence_fusion", "name": "Fusing Multi-Sensor Evidence", "progress": 85})
-        mission["progress"] = 85
-        from server.agent.fusion import calculate_calibrated_confidence
-        confidence_pct, is_abstained, abstention_reason = calculate_calibrated_confidence(
-            optical_out, sar_out, change_out
-        )
-        yield emit("step_done", {
-            "step": "evidence_fusion",
-            "name": f"Evidence Fusion — Confidence: {confidence_pct}%",
-            "progress": 90,
-            "confidence": confidence_pct,
-        })
-        await asyncio.sleep(0.1)
-
-        # Step 7: Compile final results through orchestrator
-        yield emit("step_start", {"step": "report_generation", "name": "Generating Intelligence Report", "progress": 92})
-        mission["progress"] = 92
-        context = {
-            "lat": lat, "lon": lon, "name": loc_name,
-            "selectedYear": selected_year,
-        }
-        full_result = agent.execute_pipeline(query, context)
-        mission["results"] = full_result
-        mission["status"] = "complete"
-        mission["progress"] = 100
-        mission["steps"].append({"name": "Report Generation", "status": "done"})
-
-        yield emit("step_done", {"step": "report_generation", "name": "Intelligence Report Ready", "progress": 100})
-        await asyncio.sleep(0.05)
-
-        # Final: emit complete result
-        yield emit("mission_complete", {
-            "mission_id": mission_id,
-            "confidence": confidence_pct,
-            "result": full_result,
-        })
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    async def events():
+        cursor = last
+        heartbeat = time.monotonic()
+        while True:
+            rows = await asyncio.to_thread(app.state.missions.events, mission_id, cursor)
+            for cursor, kind, data in rows:
+                yield f"id: {cursor}\nevent: {kind}\ndata: {data}\n\n"
+                if kind in ("mission_complete", "mission_error"):
+                    return
+            if not rows and (await asyncio.to_thread(get_mission, mission_id))["status"] in ("complete", "failed"):
+                # A worker can commit between the events query and status read.
+                if not await asyncio.to_thread(app.state.missions.events, mission_id, cursor):
+                    return
+            if time.monotonic() - heartbeat >= 10:
+                yield ": heartbeat\n\n"
+                heartbeat = time.monotonic()
+            await asyncio.sleep(0.25)
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# MISTRAL AI PROXY — Keeps API key server-side
-# ═══════════════════════════════════════════════════════════════════════════
-
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(min_length=1, max_length=6000)
 
 
 class LLMProxyRequest(BaseModel):
-    messages: List[Dict[str, str]]
-    model: str = "qwen/qwen3.8-27b"
-    temperature: float = 0.4
-    stream: bool = False
-    max_tokens: int = 2048
+    messages: list[ChatMessage] = Field(min_length=1, max_length=8)
+    temperature: float = Field(default=0.4, ge=0, le=1)
+    stream: Literal[False] = False
+    max_tokens: int = Field(default=1024, ge=1, le=2048)
 
 
 @app.post("/api/ai/chat")
@@ -484,8 +411,8 @@ async def groq_proxy(req: LLMProxyRequest):
                     "Content-Type": "application/json",
                 },
                 json={
-                    "model": req.model,
-                    "messages": req.messages,
+                    "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                    "messages": [m.model_dump() for m in req.messages],
                     "temperature": req.temperature,
                     "max_tokens": req.max_tokens,
                     "stream": req.stream,
@@ -494,12 +421,17 @@ async def groq_proxy(req: LLMProxyRequest):
             )
             if resp.status_code == 200:
                 return resp.json()
-            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+            raise HTTPException(status_code=429 if resp.status_code == 429 else 502, detail="Chat provider could not complete this request.")
         except httpx.TimeoutException:
             raise HTTPException(status_code=504, detail="Groq API timeout")
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+        except httpx.RequestError as exc:
+            raise HTTPException(502, "Chat provider unavailable.") from exc
+
+
+# A production build and the API share one origin and one authentication boundary.
+if Path("dist/index.html").is_file():
+    app.mount("/", StaticFiles(directory="dist", html=True), name="frontend")
 
 
 if __name__ == "__main__":
-    uvicorn.run("server.main:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("server.main:app", host="127.0.0.1", port=8000, reload=False)

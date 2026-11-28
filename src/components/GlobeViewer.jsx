@@ -1,3 +1,5 @@
+import { CURRENT_YEAR, historicalImagery } from '../services/imagery.js';
+import { apiFetch } from '../services/api.js';
 import React, { useEffect, useRef, useCallback, useState } from 'react';
 import {
   Viewer,
@@ -14,10 +16,8 @@ import {
   defined,
   RequestScheduler,
   Color,
-  Ion,
   UrlTemplateImageryProvider,
   WebMercatorTilingScheme,
-  createOsmBuildingsAsync,
   NearFarScalar,
   VerticalOrigin,
   HorizontalOrigin,
@@ -25,6 +25,7 @@ import {
   Cartesian2,
   ImageryLayer,
   GeoJsonDataSource,
+  HeightReference,
 } from 'cesium';
 import 'cesium/Build/Cesium/Widgets/widgets.css';
 import { useAthreix } from '../context/AthreixContext.jsx';
@@ -97,26 +98,6 @@ function getLabelStyle(level) {
   }
 }
 
-// Multi-Decade Satellite Imagery Provider (2005 - 2026)
-// Using NASA GIBS (MODIS/VIIRS) for 100% reliable, free historical global coverage without 404/API key errors
-function getHistoricalImageryProvider(year) {
-  const y = Math.max(2005, Math.min(2024, year));
-  // Use VIIRS for 2017+ (higher resolution), MODIS for 2005-2016
-  const layerName = y >= 2017 ? 'VIIRS_SNPP_CorrectedReflectance_TrueColor' : 'MODIS_Terra_CorrectedReflectance_TrueColor';
-  // Pick a typical clear-sky post-monsoon date
-  const dateStr = `${y}-10-15`; 
-  
-  return {
-    provider: new UrlTemplateImageryProvider({
-      url: `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/${layerName}/default/${dateStr}/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg`,
-      tilingScheme: new WebMercatorTilingScheme(),
-      maximumLevel: 8, // NASA GIBS max zoom level is 8, Cesium upscales smoothly beyond this
-      credit: `NASA GIBS Global Archive ${y} (${y >= 2017 ? 'VIIRS' : 'MODIS'} 250m)`,
-    }),
-    title: `🌍 NASA GIBS Earth Archive ${y} (250m)`,
-  };
-}
-
 export default function GlobeViewer() {
   const viewerRef = useRef(null);
   const initDoneRef = useRef(false);
@@ -124,12 +105,12 @@ export default function GlobeViewer() {
   const labelsLayerRef = useRef(null);
   const sentinelLayerRef = useRef(null);
   const baseLayerRef = useRef(null);
-  const changeMaskDataSourceRef = useRef(null);
 
   const [imageryToast, setImageryToast] = useState(null);
+  const [ready, setReady] = useState(false);
 
   const { state, dispatch } = useAthreix();
-  const { flyToTrigger, cameraAction, selectedYear, labelsEnabled, roadsEnabled, mapMode, activeChangeMaskGeoJSON, showChangeMask } = state;
+  const { flyToTrigger, cameraAction, selectedYear, activeLayers, analysisLayers, layerOpacities, aoi, location, activeChangeMaskGeoJSON, showChangeMask } = state;
 
   // ═══════════════════════════════════════════════════════════════════════════
   // INIT: Set up the Cesium Viewer after component mounts
@@ -220,16 +201,6 @@ export default function GlobeViewer() {
       });
       viewer.imageryLayers.addImageryProvider(refProvider);
 
-      // ── 3D Buildings (try, but don't crash if Ion token is invalid) ─────
-      (async () => {
-        try {
-          const buildings = await createOsmBuildingsAsync();
-          viewer.scene.primitives.add(buildings);
-        } catch (e) {
-          console.warn('OSM 3D Buildings unavailable:', e.message);
-        }
-      })();
-
       // ── Entity labels for cities (always visible, independent of tiles) ─
       CITY_LABELS.forEach((loc) => {
         const s = getLabelStyle(loc.level);
@@ -262,9 +233,10 @@ export default function GlobeViewer() {
 
       // ── Initial camera position: 3D orbit over India ────────────────────
       viewer.camera.flyTo({
-        destination: Cartesian3.fromDegrees(78.9629, 20.5937, 12000000),
+        destination: Cartesian3.fromDegrees(location.lon, location.lat, Math.max(1000, location.cameraAlt)),
         duration: 0,
       });
+      setReady(true);
     };
 
     // Try immediately, then retry briefly in case viewer isn't ready yet
@@ -272,6 +244,7 @@ export default function GlobeViewer() {
     const retryTimer = setTimeout(tryInit, 500);
     const retryTimer2 = setTimeout(tryInit, 1500);
     return () => {
+      initDoneRef.current = false;
       clearTimeout(retryTimer);
       clearTimeout(retryTimer2);
     };
@@ -281,53 +254,25 @@ export default function GlobeViewer() {
   // TIMELINE: Swap imagery when selectedYear changes (2005 - 2026 Archive)
   // ═══════════════════════════════════════════════════════════════════════════
   useEffect(() => {
-    if (!initDoneRef.current) return;
+    if (!ready) return;
     const viewer = viewerRef.current?.cesiumElement;
     if (!viewer) return;
-
-    const currentYear = new Date().getFullYear();
-
-    if (selectedYear >= currentYear) {
-      // Current/future: show Esri live base, remove historical overlay
-      if (sentinelLayerRef.current) {
-        viewer.imageryLayers.remove(sentinelLayerRef.current, true);
-        sentinelLayerRef.current = null;
-      }
-      if (baseLayerRef.current) {
-        baseLayerRef.current.alpha = 1.0;
-        baseLayerRef.current.show = true;
-      }
-      setImageryToast(`🛰️ Live High-Resolution Satellite (${selectedYear})`);
+    if (sentinelLayerRef.current) viewer.imageryLayers.remove(sentinelLayerRef.current, true);
+    sentinelLayerRef.current = null;
+    baseLayerRef.current.show = selectedYear >= CURRENT_YEAR;
+    if (selectedYear >= CURRENT_YEAR) {
+      setImageryToast('Reference basemap · date varies');
     } else {
-      // Historical year selected (2005 - 2024)
-      if (sentinelLayerRef.current) {
-        viewer.imageryLayers.remove(sentinelLayerRef.current, true);
-        sentinelLayerRef.current = null;
-      }
-
-      const { provider, title } = getHistoricalImageryProvider(selectedYear);
-      // Insert at index 1 (above base, below roads/labels)
-      const layer = viewer.imageryLayers.addImageryProvider(provider, 1);
-      layer.alpha = 1.0;
-      layer.show = true;
-      sentinelLayerRef.current = layer;
-
-      // Keep base layer at full opacity so if historical tiles fail (404), it falls back to the live basemap instead of a white void!
-      if (baseLayerRef.current) {
-        baseLayerRef.current.alpha = 1.0;
-      }
-
-      setImageryToast(title);
+      const archive = historicalImagery(selectedYear);
+      const provider = new UrlTemplateImageryProvider({
+        url: archive.url, tilingScheme: new WebMercatorTilingScheme(), maximumLevel: 9, credit: 'NASA GIBS',
+      });
+      provider.errorEvent.addEventListener(() => setImageryToast(`${archive.title} · some tiles unavailable`));
+      sentinelLayerRef.current = viewer.imageryLayers.addImageryProvider(provider, 1);
+      setImageryToast(archive.title);
     }
-
-    // Apply the current map filters to the newly added historical layer!
-    applyMapModeFilters(mapMode);
-
-    // Auto-hide toast
-    const t = setTimeout(() => setImageryToast(null), 4000);
     dispatch({ type: 'SET_IMAGERY_LOADING', payload: false });
-    return () => clearTimeout(t);
-  }, [selectedYear, dispatch]);
+  }, [selectedYear, ready, dispatch]);
 
   // ═══════════════════════════════════════════════════════════════════════════
   // ORBITAL: Render Real GeoJSON Change Polygons on the 3D Globe
@@ -337,50 +282,36 @@ export default function GlobeViewer() {
     const viewer = viewerRef.current?.cesiumElement;
     if (!viewer) return;
 
-    // Clear previous change mask entities
-    if (changeMaskDataSourceRef.current) {
-      viewer.dataSources.remove(changeMaskDataSourceRef.current, true);
-      changeMaskDataSourceRef.current = null;
-    }
-
-    if (!activeChangeMaskGeoJSON || !showChangeMask) return;
-
-    (async () => {
-      try {
-        const dataSource = await GeoJsonDataSource.load(activeChangeMaskGeoJSON, {
-          stroke: Color.fromCssColorString('#ff3d00'),
-          fill: Color.fromCssColorString('rgba(255, 61, 0, 0.45)'),
-          strokeWidth: 3,
-          clampToGround: true,
-        });
-
-        // Style the polygon entities
-        dataSource.entities.values.forEach(entity => {
-          if (entity.polygon) {
-            entity.polygon.outline = true;
-            entity.polygon.outlineColor = Color.fromCssColorString('#00e5ff');
-            entity.polygon.outlineWidth = 2;
-            entity.polygon.height = 10;
-            entity.polygon.extrudedHeight = 35; // 3D Extrusions for detected change clusters
-          }
-        });
-
-        viewer.dataSources.add(dataSource);
-        changeMaskDataSourceRef.current = dataSource;
-
-        // Fly camera to the change bounding box
-        if (activeChangeMaskGeoJSON.bbox) {
-          const [minLon, minLat, maxLon, maxLat] = activeChangeMaskGeoJSON.bbox;
-          viewer.camera.flyTo({
-            destination: Cartesian3.fromDegrees((minLon + maxLon) / 2, (minLat + maxLat) / 2, 4500),
-            duration: 1.8,
-          });
-        }
-      } catch (err) {
-        console.warn('GeoJSON Change Mask rendering error:', err);
+    if (!ready) return;
+    let disposed = false;
+    const loaded = [];
+    const add = async (geojson, color) => {
+      const source = await GeoJsonDataSource.load(geojson, {
+        stroke: Color.fromCssColorString(color), fill: Color.fromCssColorString(color).withAlpha(0.25),
+        markerColor: Color.fromCssColorString(color), strokeWidth: 2, clampToGround: true,
+      });
+      if (!disposed && !viewer.isDestroyed()) {
+        await viewer.dataSources.add(source);
+        if (disposed && !viewer.isDestroyed()) viewer.dataSources.remove(source, true);
+        else loaded.push(source);
       }
-    })();
-  }, [activeChangeMaskGeoJSON, showChangeMask]);
+    };
+    if (activeChangeMaskGeoJSON && showChangeMask) add(activeChangeMaskGeoJSON, '#ff6e40').catch(console.warn);
+    const geom = aoi.geometry;
+    const circle = geom?.type === 'Point' && geom.radius ? viewer.entities.add({
+      position: Cartesian3.fromDegrees(...geom.coordinates),
+      ellipse: { semiMajorAxis: geom.radius, semiMinorAxis: geom.radius,
+        material: Color.CYAN.withAlpha(0.2), heightReference: HeightReference.CLAMP_TO_GROUND },
+    }) : null;
+    if (geom && !circle) add(geom, '#00e5ff').catch(console.warn);
+    return () => {
+      disposed = true;
+      if (!viewer.isDestroyed()) {
+        if (circle) viewer.entities.remove(circle);
+        loaded.forEach(source => viewer.dataSources.remove(source, true));
+      }
+    };
+  }, [ready, aoi.geometry, activeChangeMaskGeoJSON, showChangeMask]);
 
   // ═══════════════════════════════════════════════════════════════════════════
   // CAMERA ACTIONS: Zoom, tilt, compass
@@ -449,46 +380,43 @@ export default function GlobeViewer() {
   // LAYER TOGGLES & MAP MODE
   // ═══════════════════════════════════════════════════════════════════════════
   useEffect(() => {
-    if (labelsLayerRef.current) labelsLayerRef.current.show = labelsEnabled;
-    // We intentionally DO NOT hide viewer.entities (CITY_LABELS) so that major cities never vanish!
-  }, [labelsEnabled]);
+    if (!ready) return;
+    labelsLayerRef.current.show = activeLayers.labels;
+    roadsLayerRef.current.show = activeLayers.roads;
+  }, [ready, activeLayers.labels, activeLayers.roads]);
 
   useEffect(() => {
-    if (roadsLayerRef.current) roadsLayerRef.current.show = roadsEnabled;
-  }, [roadsEnabled]);
-
-
-  // Helper function to apply color filters to active raster layers
-  const applyMapModeFilters = useCallback((mode) => {
-    const layers = [baseLayerRef.current, sentinelLayerRef.current].filter(Boolean);
-    
-    layers.forEach(layer => {
-      switch (mode) {
-        case 'sar':
-          layer.saturation = 0.0;
-          layer.contrast = 1.8;
-          layer.brightness = 1.2;
-          layer.hue = 0.0;
-          break;
-        case 'ndvi':
-          layer.saturation = 2.5;
-          layer.contrast = 1.5;
-          layer.brightness = 1.0;
-          layer.hue = 2.0; 
-          break;
-        default:
-          layer.saturation = 1.0;
-          layer.contrast = 1.0;
-          layer.brightness = 1.0;
-          layer.hue = 0.0;
-          break;
+    const viewer = viewerRef.current?.cesiumElement;
+    if (!viewer || !ready) return;
+    const layers = [];
+    const controller = new AbortController();
+    const center = aoi.center || location;
+    const types = { ndvi: 'ndvi', ndwi: 'ndwi', ndbi: 'ndbi', sar: 'sar_vv' };
+    const timer = setTimeout(() => {
+      for (const [key, layer_type] of Object.entries(types)) {
+        if (!analysisLayers[key]) continue;
+        apiFetch('/api/ee/tiles', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal, body: JSON.stringify({ lat: center.lat, lon: center.lon,
+            year: selectedYear, layer_type, aoi: aoi.geometry }) })
+          .then(res => res.json()).then(data => {
+            if (controller.signal.aborted || viewer.isDestroyed()) return;
+            if (data.status !== 'success') throw new Error('Spectral layer unavailable');
+            const layer = viewer.imageryLayers.addImageryProvider(new UrlTemplateImageryProvider({
+              url: data.tile_url, tilingScheme: new WebMercatorTilingScheme(), credit: 'Earth Engine',
+            }));
+            layer.alpha = layerOpacities[key] ?? 0.7;
+            layers.push(layer);
+          }).catch(() => {
+            if (!controller.signal.aborted) setImageryToast('Some spectral layers unavailable');
+          });
       }
-    });
-  }, []);
-
-  useEffect(() => {
-    applyMapModeFilters(mapMode);
-  }, [mapMode, applyMapModeFilters]);
+    }, 350);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      if (!viewer.isDestroyed()) layers.forEach(layer => viewer.imageryLayers.remove(layer, true));
+    };
+  }, [ready, aoi, location.lat, location.lon, selectedYear, analysisLayers, layerOpacities]);
 
   // ═══════════════════════════════════════════════════════════════════════════
   // HUD: Track camera position
