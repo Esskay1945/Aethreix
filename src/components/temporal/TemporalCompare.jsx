@@ -1,194 +1,93 @@
-import React, { useState, useRef, useCallback, useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
 import { useAthreix } from '../../context/AthreixContext.jsx';
+import { apiFetch } from '../../services/api.js';
 
-/**
- * TemporalCompare — Before/After comparison modes (Spec §19)
- * 
- * Modes:
- * - Swipe: draggable vertical divider between two years
- * - Flicker: rapidly alternating between dates
- * - Side-by-side: two synchronized map views
- */
 export default function TemporalCompare() {
   const { state, dispatch } = useAthreix();
-  const { temporalCompare } = state;
-  const [mode, setMode] = useState('swipe'); // swipe | flicker | sidebyside
-  const [swipePosition, setSwipePosition] = useState(50);
-  const [flickerState, setFlickerState] = useState('before');
-  const [flickerSpeed, setFlickerSpeed] = useState(800);
-  const containerRef = useRef(null);
-  const isDragging = useRef(false);
-  const flickerInterval = useRef(null);
+  const selection = state.temporalCompare;
+  if (!selection.active) return null;
 
-  if (!temporalCompare?.active) return null;
+  return <Comparison key={JSON.stringify(selection)} selection={selection}
+    close={() => dispatch({ type: 'SET_TEMPORAL_COMPARE', payload: { active: false } })} />;
+}
 
-  const { beforeYear, afterYear, beforeTileUrl, afterTileUrl } = temporalCompare;
+function Comparison({ selection, close }) {
+  const { location, aoi, beforeYear, afterYear } = selection;
+  const [before, setBefore] = useState(beforeYear);
+  const [after, setAfter] = useState(afterYear);
+  const [mode, setMode] = useState('swipe');
+  const [position, setPosition] = useState(50);
+  const [showAfter, setShowAfter] = useState(true);
+  const center = aoi?.center || location;
+  const maxYear = new Date().getFullYear();
 
-  // Swipe drag handling
-  const handleMouseDown = useCallback(() => {
-    isDragging.current = true;
-  }, []);
-
-  const handleMouseMove = useCallback((e) => {
-    if (!isDragging.current || !containerRef.current) return;
-    const rect = containerRef.current.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * 100;
-    setSwipePosition(Math.max(5, Math.min(95, x)));
-  }, []);
-
-  const handleMouseUp = useCallback(() => {
-    isDragging.current = false;
-  }, []);
-
-  // Flicker auto-toggle
   useEffect(() => {
-    if (mode === 'flicker') {
-      flickerInterval.current = setInterval(() => {
-        setFlickerState(prev => prev === 'before' ? 'after' : 'before');
-      }, flickerSpeed);
-      return () => clearInterval(flickerInterval.current);
-    }
-    return () => {};
-  }, [mode, flickerSpeed]);
+    if (mode !== 'flicker') return;
+    const timer = setInterval(() => setShowAfter(current => !current), 800);
+    return () => clearInterval(timer);
+  }, [mode]);
 
-  const handleClose = () => {
-    dispatch({ type: 'SET_TEMPORAL_COMPARE', payload: { active: false } });
-  };
-
+  const validYears = before >= 2017 && after <= maxYear && before < after;
+  const sideBySide = mode === 'sidebyside';
   return (
-    <div className="temporal-compare glass-panel" ref={containerRef}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-      onMouseLeave={handleMouseUp}
-    >
-      {/* Header */}
+    <div className="temporal-compare glass-panel">
       <div className="temporal-header">
-        <div className="temporal-title">
-          <span className="temporal-icon">⏱️</span>
-          <span>Temporal Comparison</span>
-        </div>
-        <div className="temporal-modes">
-          <button
-            className={`temporal-mode-btn ${mode === 'swipe' ? 'active' : ''}`}
-            onClick={() => setMode('swipe')}
-            title="Swipe between dates"
-          >
-            ↔️ Swipe
-          </button>
-          <button
-            className={`temporal-mode-btn ${mode === 'flicker' ? 'active' : ''}`}
-            onClick={() => setMode('flicker')}
-            title="Rapidly alternate between dates"
-          >
-            ⚡ Flicker
-          </button>
-          <button
-            className={`temporal-mode-btn ${mode === 'sidebyside' ? 'active' : ''}`}
-            onClick={() => setMode('sidebyside')}
-            title="Side-by-side comparison"
-          >
-            ◻️◻️ Side by Side
-          </button>
-          <button className="temporal-close-btn" onClick={handleClose}>✕</button>
-        </div>
+        <span className="temporal-title">Compare Sentinel-2 composites</span>
+        <button aria-label="Close comparison" className="temporal-close-btn" onClick={close}>✕</button>
       </div>
-
-      {/* Comparison Area */}
-      <div className="temporal-comparison-area">
-        {mode === 'swipe' && (
-          <div className="temporal-swipe">
-            <div className="swipe-before" style={{ clipPath: `inset(0 ${100 - swipePosition}% 0 0)` }}>
-              <div className="swipe-label before-label">{beforeYear}</div>
-              {beforeTileUrl ? (
-                <img src={beforeTileUrl} alt={`${beforeYear}`} className="swipe-img" />
-              ) : (
-                <div className="swipe-placeholder">
-                  <span>{beforeYear} Imagery</span>
-                  <span className="swipe-hint">Sentinel-2 Composite</span>
-                </div>
-              )}
-            </div>
-            <div className="swipe-after">
-              <div className="swipe-label after-label">{afterYear}</div>
-              {afterTileUrl ? (
-                <img src={afterTileUrl} alt={`${afterYear}`} className="swipe-img" />
-              ) : (
-                <div className="swipe-placeholder after">
-                  <span>{afterYear} Imagery</span>
-                  <span className="swipe-hint">Sentinel-2 Composite</span>
-                </div>
-              )}
-            </div>
-            <div
-              className="swipe-handle"
-              style={{ left: `${swipePosition}%` }}
-              onMouseDown={handleMouseDown}
-            >
-              <div className="swipe-handle-grip">
-                <span>◀</span>
-                <div className="swipe-handle-line" />
-                <span>▶</span>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {mode === 'flicker' && (
-          <div className="temporal-flicker">
-            <div className={`flicker-panel ${flickerState === 'before' ? 'visible' : ''}`}>
-              <div className="swipe-label before-label">{beforeYear}</div>
-              <div className="swipe-placeholder">
-                <span>{beforeYear} — Flicker Mode</span>
-              </div>
-            </div>
-            <div className={`flicker-panel ${flickerState === 'after' ? 'visible' : ''}`}>
-              <div className="swipe-label after-label">{afterYear}</div>
-              <div className="swipe-placeholder after">
-                <span>{afterYear} — Flicker Mode</span>
-              </div>
-            </div>
-            <div className="flicker-controls">
-              <span>Speed:</span>
-              <input
-                type="range"
-                min="200"
-                max="2000"
-                step="100"
-                value={flickerSpeed}
-                onChange={(e) => setFlickerSpeed(parseInt(e.target.value))}
-              />
-              <span>{flickerSpeed}ms</span>
-            </div>
-          </div>
-        )}
-
-        {mode === 'sidebyside' && (
-          <div className="temporal-sidebyside">
-            <div className="sidebyside-panel">
-              <div className="swipe-label before-label">{beforeYear}</div>
-              <div className="swipe-placeholder">
-                <span>{beforeYear}</span>
-                <span className="swipe-hint">Sentinel-2 Composite</span>
-              </div>
-            </div>
-            <div className="sidebyside-divider" />
-            <div className="sidebyside-panel">
-              <div className="swipe-label after-label">{afterYear}</div>
-              <div className="swipe-placeholder after">
-                <span>{afterYear}</span>
-                <span className="swipe-hint">Sentinel-2 Composite</span>
-              </div>
-            </div>
-          </div>
-        )}
+      <div className="temporal-options">
+        <label>Before <input type="number" min="2017" max={maxYear} value={before} onChange={e => setBefore(Number(e.target.value))} /></label>
+        <label>After <input type="number" min="2017" max={maxYear} value={after} onChange={e => setAfter(Number(e.target.value))} /></label>
+        {Object.entries({ swipe: 'Swipe', flicker: 'Flicker', sidebyside: 'Side by side' }).map(([key, label]) =>
+          <button key={key} className={`temporal-mode-btn ${mode === key ? 'active' : ''}`}
+            onClick={() => setMode(key)}>{label}</button>)}
       </div>
-
-      {/* Year Labels Footer */}
-      <div className="temporal-footer">
-        <span className="temporal-year before">{beforeYear}</span>
-        <span className="temporal-vs">vs</span>
-        <span className="temporal-year after">{afterYear}</span>
-      </div>
+      {validYears ? <div className={`temporal-comparison-area comparison-maps ${sideBySide ? 'split' : ''}`}>
+        <ImageryPane {...{ center, aoi }} year={before} hidden={mode === 'flicker' && showAfter} />
+        <ImageryPane {...{ center, aoi }} year={after} hidden={mode === 'flicker' && !showAfter}
+          clip={mode === 'swipe' ? `inset(0 0 0 ${position}%)` : undefined} />
+      </div> : <div className="temporal-options">Choose two different years in chronological order from 2017 onward.</div>}
+      {validYears && mode === 'swipe' &&
+        <label className="temporal-options">Swipe divider
+          <input type="range" min="5" max="95" value={position} onChange={e => setPosition(Number(e.target.value))} />
+        </label>}
     </div>
   );
+}
+
+function ImageryPane({ center, aoi, year, clip, hidden }) {
+  const container = useRef();
+  const [status, setStatus] = useState('');
+  const { lat, lon } = center;
+  const geometry = aoi?.geometry;
+  useEffect(() => {
+    const map = L.map(container.current, { zoomControl: false, attributionControl: false, dragging: false,
+      scrollWheelZoom: false, doubleClickZoom: false, boxZoom: false, keyboard: false, touchZoom: false })
+      .setView([lat, lon], 13);
+    const resize = new ResizeObserver(() => {
+      map.invalidateSize();
+      map.setView([lat, lon], 13, { animate: false });
+    });
+    resize.observe(container.current);
+    const controller = new AbortController();
+    setStatus('Loading imagery…');
+    apiFetch('/api/ee/tiles', {
+      method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lat, lon, year, layer_type: 'true_color', aoi: geometry?.type === 'Point' && !geometry.radius ? null : geometry }),
+    }).then(response => response.json()).then(result => {
+      if (controller.signal.aborted) return;
+      if (result.status !== 'success') throw new Error(result.error || 'No imagery available.');
+      const tile = L.tileLayer(result.tile_url).addTo(map);
+      tile.once('load', () => setStatus(''));
+      tile.on('tileerror', () => setStatus('Some imagery tiles unavailable.'));
+    }).catch(error => {
+      if (!controller.signal.aborted) setStatus(error.message);
+    });
+    return () => { controller.abort(); resize.disconnect(); map.remove(); };
+  }, [lat, lon, year, geometry]);
+  return <div className="comparison-pane" style={{ clipPath: clip, visibility: hidden ? 'hidden' : 'visible' }}>
+    <div ref={container} className="comparison-map" />
+    <div className="comparison-caption" style={clip ? { left: "auto", right: 8 } : undefined}>{year} · Earth Engine{status && ` · ${status}`}</div>
+  </div>;
 }

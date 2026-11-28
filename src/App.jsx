@@ -1,3 +1,4 @@
+import PixelInspector from './components/analysis/PixelInspector.jsx';
 import React, { lazy, Suspense } from 'react';
 import GoogleMapViewer from './components/GoogleMapViewer.jsx';
 import SearchBar from './components/SearchBar.jsx';
@@ -107,7 +108,7 @@ export default function App() {
       {/* ═══════════════════════════════════════════════════════════════════
           DRAW-TO-ANALYZE (shown when AOI is drawn)
       ═══════════════════════════════════════════════════════════════════ */}
-      <DrawAnalyze />
+      <DrawAnalyze key={JSON.stringify([state.aoi.geometry, state.selectedYear])} />
 
       {/* ═══════════════════════════════════════════════════════════════════
           HUD & Street View
@@ -129,6 +130,7 @@ export default function App() {
           ANOMALY SCANNER
       ═══════════════════════════════════════════════════════════════════ */}
       <AnomalyScanner />
+      <PixelInspector />
 
       {/* ═══════════════════════════════════════════════════════════════════
           BOTTOM: Timeline

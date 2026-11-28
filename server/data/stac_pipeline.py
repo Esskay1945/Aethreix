@@ -9,60 +9,54 @@ If real data is unavailable, the system reports it honestly.
 import requests
 import numpy as np
 from typing import Dict, Any, List
-from datetime import datetime
+from json import dumps
 import io
 from PIL import Image
 
-COPERNICUS_STAC_URL = "https://catalogue.dataspace.copernicus.eu/stac/search"
-PLANETARY_COMPUTER_STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1/search"
+from urllib.parse import urljoin, urlsplit
+
+COPERNICUS_STAC_URL = "https://stac.dataspace.copernicus.eu/v1/search"
 
 
-def query_stac_scenes(
-    lat: float,
-    lon: float,
-    start_year: int,
-    end_year: int,
-    max_cloud_cover: float = 20.0
-) -> List[Dict[str, Any]]:
-    """
-    Queries STAC API for Sentinel-2 L2A scenes around coordinates across the given year range.
-    Returns real results or an empty list — never synthesizes fake catalog entries.
-    """
-    delta = 0.05
-    bbox = [lon - delta, lat - delta, lon + delta, lat + delta]
-    start_date = f"{start_year}-01-01T00:00:00Z"
-    end_date = f"{end_year}-12-31T23:59:59Z"
+class CatalogUnavailable(Exception):
+    pass
 
-    headers = {"User-Agent": "ORBITAL-GEOINT-Engine/2.0", "Content-Type": "application/json"}
-    payload = {
-        "collections": ["SENTINEL-2"],
-        "bbox": bbox,
-        "datetime": f"{start_date}/{end_date}",
-        "query": {"cloudCover": {"lte": max_cloud_cover}},
-        "limit": 10
-    }
 
-    results = []
+def query_stac_scenes(lat, lon, start_year, end_year, max_cloud_cover=20, geometry=None):
+    """Read up to 300 catalogue records. Return the sample and its coverage explicitly."""
+    params = {"collections": "sentinel-2-l2a", "limit": 100,
+              "datetime": f"{start_year}-01-01T00:00:00Z/{end_year}-12-31T23:59:59Z",
+              "filter-lang": "cql2-text", "filter": f"eo:cloud_cover <= {float(max_cloud_cover)}"}
+    if geometry:
+        params["intersects"] = dumps({k: geometry[k] for k in ("type", "coordinates")})
+    else:
+        params["bbox"] = ",".join(map(str, [max(-180, lon-.05), max(-90, lat-.05),
+                                             min(180, lon+.05), min(90, lat+.05)]))
+    url = COPERNICUS_STAC_URL
+    scenes = {}
     try:
-        resp = requests.post(COPERNICUS_STAC_URL, json=payload, headers=headers, timeout=5)
-        if resp.status_code == 200:
-            data = resp.json()
-            features = data.get("features", [])
-            for f in features:
-                props = f.get("properties", {})
-                results.append({
-                    "id": f.get("id"),
-                    "platform": props.get("platform", "Sentinel-2"),
-                    "datetime": props.get("datetime", ""),
-                    "cloud_cover": props.get("cloudCover", 0.0),
-                    "bbox": f.get("bbox", bbox),
-                    "source": "Copernicus Data Space"
-                })
-    except Exception as e:
-        # STAC unavailable — return empty, NOT fake data
-        pass
-
-    return results  # May be empty — that's honest
+        for _ in range(3):
+            response = requests.get(url, params=params, timeout=8, allow_redirects=False)
+            if response.status_code != 200:
+                raise CatalogUnavailable("Catalogue request failed.")
+            page = response.json()
+            for feature in page["features"]:
+                props = feature["properties"]
+                scenes[feature["id"]] = {"id": feature["id"], "platform": props.get("platform") or "Sentinel-2",
+                    "datetime": props.get("datetime") or "", "cloud_cover": props.get("eo:cloud_cover"),
+                    "source": "Copernicus Data Space"}
+            url = next((link["href"] for link in page.get("links", []) if link.get("rel") == "next"), None)
+            if not url:
+                break
+            # Pagination stays on the official HTTPS search endpoint.
+            url = urljoin(COPERNICUS_STAC_URL, url)
+            target = urlsplit(url)
+            if (target.scheme, target.netloc, target.path) != ("https", "stac.dataspace.copernicus.eu", "/v1/search"):
+                raise CatalogUnavailable("Unsupported catalogue continuation.")
+            params = None
+    except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+        raise CatalogUnavailable("Catalogue unavailable.") from exc
+    return {"scenes": list(scenes.values()), "truncated": bool(url), "status": "available"}
 
 
 def fetch_tile_spectral_matrix(

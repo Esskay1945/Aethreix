@@ -1,3 +1,4 @@
+import { apiFetch } from '../../services/api.js';
 import React, { useState } from 'react';
 import { useAthreix } from '../../context/AthreixContext.jsx';
 
@@ -22,15 +23,15 @@ export default function DrawAnalyze() {
     setError(null);
     setResults(null);
 
-    const lat = aoi.center?.lat || location.lat;
-    const lon = aoi.center?.lon || location.lon;
+    const lat = aoi.center?.lat ?? location.lat;
+    const lon = aoi.center?.lon ?? location.lon;
 
     try {
       // Fetch enhanced indices from Earth Engine
-      const resp = await fetch('http://127.0.0.1:8000/api/ee/enhanced-indices', {
+      const resp = await apiFetch('/api/ee/enhanced-indices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lat, lon, year: selectedYear, buffer_m: 3000 }),
+        body: JSON.stringify({ lat, lon, year: selectedYear, aoi: aoi.geometry }),
       });
 
       if (!resp.ok) throw new Error('Server error');
@@ -49,16 +50,7 @@ export default function DrawAnalyze() {
   };
 
   const handleAskOrbital = () => {
-    dispatch({ type: 'OPEN_CHAT' });
-    dispatch({
-      type: 'ADD_MESSAGE',
-      payload: {
-        id: Date.now(),
-        role: 'user',
-        text: `Analyze changes in this area since 2020. Location: ${location.name || `${location.lat.toFixed(4)}°N, ${location.lon.toFixed(4)}°E`}`,
-        timestamp: new Date(),
-      },
-    });
+    dispatch({ type: 'QUEUE_QUERY', payload: { text: 'Analyze changes in the selected area.' } });
   };
 
   return (

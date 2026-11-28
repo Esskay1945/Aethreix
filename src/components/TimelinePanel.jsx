@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { useAthreix } from '../context/AthreixContext.jsx';
-import { getDataAvailability } from '../services/EODataService.js';
+import { CURRENT_YEAR } from '../services/imagery.js';
+import { getDataAvailability, catalogYears } from '../services/EODataService.js';
 
 /**
  * TimelinePanel — Data-driven temporal navigation.
@@ -18,15 +19,16 @@ export default function TimelinePanel() {
 
   // Fetch real data availability when location changes
   useEffect(() => {
+    let stale = false;
     const fetchAvailability = async () => {
       if (location.cameraAlt < 500000) {
         const data = await getDataAvailability(location.lat, location.lon);
-        dispatch({ type: 'SET_AVAILABLE_DATA', payload: data });
+        if (!stale) dispatch({ type: 'SET_AVAILABLE_DATA', payload: data });
       }
     };
 
     const debounce = setTimeout(fetchAvailability, 1500);
-    return () => clearTimeout(debounce);
+    return () => { stale = true; clearTimeout(debounce); };
   }, [location.lat, location.lon, location.cameraAlt, dispatch]);
 
   // Close date picker on outside click
@@ -48,7 +50,7 @@ export default function TimelinePanel() {
   );
 
   const handlePickerSubmit = useCallback(() => {
-    const y = Math.max(2013, Math.min(2026, pickerYear));
+    const y = Math.max(2013, Math.min(CURRENT_YEAR, pickerYear));
     dispatch({ type: 'SET_SELECTED_YEAR', payload: y });
     setShowDatePicker(false);
   }, [pickerYear, dispatch]);
@@ -61,13 +63,18 @@ export default function TimelinePanel() {
   // Build year range from available data or known sensor dates
   const years = availableData.length > 0
     ? availableData
-    : getDefaultYears();
+    : catalogYears();
 
   return (
     <div className="timeline-panel glass-panel">
       <div className="timeline-content">
         <div className="timeline-header">
-          <span className="timeline-title">Temporal Navigator</span>
+          <div className="timeline-header-right"><span className="timeline-title">Temporal Navigator</span>
+            <button className="temporal-mode-btn" onClick={() => dispatch({ type: 'SET_TEMPORAL_COMPARE',
+              payload: { active: true, location, aoi: state.aoi,
+                beforeYear: Math.min(2020, Math.max(2017, selectedYear - 1)),
+                afterYear: Math.max(2018, selectedYear) } })}>Compare years</button>
+          </div>
           <div className="timeline-header-right">
             <span className="timeline-selected-date">{selectedYear}</span>
             <div className="calendar-picker-container" ref={pickerRef}>
@@ -102,12 +109,12 @@ export default function TimelinePanel() {
                       onChange={(e) => setPickerYear(parseInt(e.target.value) || 2024)}
                       onKeyDown={handlePickerKeyDown}
                       min="2013"
-                      max="2026"
+                      max={CURRENT_YEAR}
                       autoFocus
                     />
                     <button
                       className="picker-arrow-btn"
-                      onClick={() => setPickerYear(y => Math.min(2026, y + 1))}
+                      onClick={() => setPickerYear(y => Math.min(CURRENT_YEAR, y + 1))}
                     >
                       ›
                     </button>
@@ -143,9 +150,6 @@ export default function TimelinePanel() {
           <div className="timeline-line"></div>
           <div className="timeline-marks">
             {years.map((item) => {
-              const hasSentinel2 = item.sensors?.some(s => s.name === 'Sentinel-2');
-              const hasSentinel1 = item.sensors?.some(s => s.name === 'Sentinel-1 SAR');
-              const hasLandsat = item.sensors?.some(s => s.name === 'Landsat-8');
               const hasRealData = item.hasData === true;
 
               return (
@@ -153,9 +157,7 @@ export default function TimelinePanel() {
                   key={item.year}
                   className={`timeline-mark ${
                     item.year === selectedYear ? 'active' : ''
-                  } ${hasRealData ? 'has-data' : ''} ${
-                    hasSentinel2 ? 'available' : ''
-                  } ${hasSentinel1 ? 'sar-available' : ''}`}
+                  } ${hasRealData ? 'has-data available' : ''}`}
                   onClick={() => handleYearClick(item.year)}
                   title={buildTooltip(item)}
                 >
@@ -168,51 +170,16 @@ export default function TimelinePanel() {
         </div>
 
         <div className="timeline-legend">
-          <div className="legend-item">
-            <span className="legend-dot optical"></span>
-            <span>Sentinel-2 (2015+)</span>
-          </div>
-          <div className="legend-item">
-            <span className="legend-dot sar"></span>
-            <span>Sentinel-1 SAR (2014+)</span>
-          </div>
-          <div className="legend-item">
-            <span className="legend-dot landsat"></span>
-            <span>Landsat-8 (2013+)</span>
-          </div>
-          <div className="legend-item">
-            <span className="legend-dot active"></span>
-            <span>Selected</span>
-          </div>
+          <div className="legend-item"><span className="legend-dot optical" />Sentinel-2 L2A scenes found</div>
+          <div className="legend-item"><span className="legend-dot active" />Selected</div>
         </div>
       </div>
     </div>
   );
 }
 
-function getDefaultYears() {
-  const result = [];
-  for (let y = 2013; y <= 2026; y++) {
-    const sensors = [];
-    if (y >= 2013) sensors.push({ name: 'Landsat-8', count: null, avgCloudCover: null });
-    if (y >= 2014) sensors.push({ name: 'Sentinel-1 SAR', count: null, avgCloudCover: null });
-    if (y >= 2015) sensors.push({ name: 'Sentinel-2', count: null, avgCloudCover: null });
-    result.push({ year: y, sensors, hasData: null });
-  }
-  return result;
-}
-
 function buildTooltip(item) {
-  const parts = [`${item.year}`];
-  if (item.sensors) {
-    for (const s of item.sensors) {
-      const countStr = s.count !== null ? ` (${s.count} scenes)` : '';
-      const ccStr = s.avgCloudCover !== null ? ` | Cloud: ${Math.round(s.avgCloudCover)}%` : '';
-      parts.push(`${s.name}${countStr}${ccStr}`);
-    }
-  }
-  if (item.hasData === null) {
-    parts.push('Data availability: checking...');
-  }
-  return parts.join('\n');
+  if (item.hasData === true) return 'Sentinel-2 L2A scenes found in the catalogue sample';
+  if (item.hasData === false) return 'No Sentinel-2 L2A scenes in the catalogue search';
+  return 'Local availability unknown';
 }

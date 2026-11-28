@@ -10,11 +10,13 @@ that generates a dynamic Directed Acyclic Graph (DAG) for each query.
 
 import time
 import re
+from datetime import date
 from typing import Dict, Any, List
 from server.agent.specialists import OpticalVQASpecialist, ChangeDetectionSpecialist, SARFusionSpecialist, VisualGeolocationSpecialist
 from server.agent.fusion import calculate_calibrated_confidence
 from server.agent.audit import AuditTrail
-from server.data.stac_pipeline import query_stac_scenes
+from server.data.stac_pipeline import query_stac_scenes, CatalogUnavailable
+from server.services.location import resolve_location
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -99,13 +101,14 @@ INTENT_SIGNALS = {
 
 
 class OrbitalAgent:
-    def __init__(self):
+    def __init__(self, disabled=()):
+        self.disabled = frozenset(disabled)
         self.optical_specialist = OpticalVQASpecialist()
         self.change_specialist = ChangeDetectionSpecialist()
         self.sar_specialist = SARFusionSpecialist()
         self.visual_geo_specialist = VisualGeolocationSpecialist()
 
-    def plan_mission(self, query: str) -> Dict[str, Any]:
+    def plan_mission(self, query: str, selected_year=2024) -> Dict[str, Any]:
         """
         Dynamic Mission Planner: Generates a structured execution plan (DAG)
         based on the query's intent.
@@ -123,8 +126,8 @@ class OrbitalAgent:
         q = query.lower()
 
         # ── Extract temporal parameters ──
-        from_year = 2020
-        to_year = 2026
+        from_year = min(2020, selected_year - 1)
+        to_year = selected_year
 
         since_match = re.search(r'since\s+(\d{4})', q)
         if since_match:
@@ -151,7 +154,11 @@ class OrbitalAgent:
             best_intent = "optical_vqa"
 
         # If temporal keywords present but no explicit change intent, upgrade to bitemporal
-        has_temporal = from_year != 2020 or to_year != 2026
+        has_temporal = bool(since_match or between_match)
+        specified_year = re.search(r"\b(?:in|for)\s+(\d{4})\b", q)
+        if specified_year and not has_temporal:
+            to_year = int(specified_year.group(1))
+            from_year = min(2020, to_year - 1)
         if has_temporal and best_intent == "optical_vqa":
             best_intent = "bitemporal_change"
 
@@ -191,20 +198,20 @@ class OrbitalAgent:
             "mission_plan": mission,
         }
 
-    def execute_pipeline(self, query: str, context: Dict[str, Any]) -> Dict[str, Any]:
+    def execute_pipeline(self, query: str, context: Dict[str, Any], on_step=None) -> Dict[str, Any]:
         """
         Executes the agentic tool graph DYNAMICALLY based on the mission plan DAG.
         Each step is dispatched according to the plan, not hardcoded if/else blocks.
         """
         audit = AuditTrail(query, context)
-        mission = self.plan_mission(query)
-        plan = mission["execution_plan"]
+        mission = self.plan_mission(query, context.get("selectedYear", 2024))
+        plan = [step for step in mission["execution_plan"] if step["step"] not in self.disabled]
         tp = mission["temporal_params"]
 
         lat = context.get("lat", 19.3)
         lon = context.get("lon", 73.209)
         loc_name = context.get("name", "Target Coordinate")
-        selected_year = context.get("selectedYear", 2024)
+        selected_year = tp["to_year"]
         aoi_geojson = context.get("aoi")
 
         image_b64 = context.get("image_base64")
@@ -225,9 +232,9 @@ class OrbitalAgent:
                 gname = geo_out["location_match"]["name"]
 
                 text_response = (
-                    f"### 🎯 **ORBITAL Visual Geolocation Successful**\n\n"
+                    f"### 🎯 **Image GPS coordinates extracted**\n\n"
                     f"**Extracted Coordinates:** `{glat}°N, {glon}°E`\n"
-                    f"**Predicted Location:** {gname}\n"
+                    f"**Location metadata:** {gname}\n"
                     f"**Localization Method:** {geo_out['geolocation_method']}\n\n"
                     f"**Identified Features:**\n"
                 )
@@ -239,11 +246,11 @@ class OrbitalAgent:
                     "evidence": {
                         "type": "visual_geolocation",
                         "model": "Visual_Geolocation_Specialist",
-                        "confidence": int(geo_out["confidence"] * 100),
+                        "confidence": None,
                         "sources": ["EXIF GPS Metadata"],
                         "location_match": geo_out["location_match"]
                     },
-                    "audit_trail": audit.get_trail() if hasattr(audit, 'get_trail') else audit.export_trace(100, False)
+                    "audit_trail": audit.get_trail() if hasattr(audit, 'get_trail') else audit.export_trace(None, False)
                 }
             else:
                 return {
@@ -252,6 +259,21 @@ class OrbitalAgent:
                     "confidence": 0,
                     "audit_trail": audit.export_trace(0, True)
                 }
+
+        needs_change = any(step["step"] == "change_detection" for step in plan)
+        if not (2000 <= tp["from_year"] <= tp["to_year"] <= date.today().year) or (
+            needs_change and tp["from_year"] == tp["to_year"]
+        ):
+            raise ValueError("The baseline year must precede the target year.")
+
+        requested_place = re.search(r"(?im)\blocation:\s*([^\n]+)", query)
+        if requested_place and not aoi_geojson:
+            place = resolve_location(requested_place.group(1).strip())
+            if not place or not (-90 <= place["lat"] <= 90 and -180 <= place["lon"] <= 180):
+                return {"text": "Location could not be resolved. Choose a result from map search.",
+                        "abstained": True, "confidence": 0, "abstention_reason": "Location unavailable."}
+            lat, lon = place["lat"], place["lon"]
+            loc_name = place.get("name") or requested_place.group(1).strip()
 
         specialist_context = {
             "lat": lat,
@@ -269,16 +291,22 @@ class OrbitalAgent:
         change_out = None
         sar_out = None
 
-        for step in plan:
+        for index, step in enumerate(plan):
             step_name = step["step"]
             tool_name = step["tool"]
 
+            if on_step:
+                on_step("step_start", step_name, int(index * 95 / len(plan)))
             t0 = time.time()
 
             if step_name == "stac_discovery":
-                stac_scenes = query_stac_scenes(lat, lon, tp["from_year"], tp["to_year"])
-                stac_count = len(stac_scenes)
-                step_results["stac_discovery"] = {"scenes_discovered": stac_count}
+                try:
+                    catalog = query_stac_scenes(lat, lon, tp["from_year"], tp["to_year"], geometry=aoi_geojson)
+                except CatalogUnavailable:
+                    catalog = {"scenes": [], "status": "unavailable", "truncated": False}
+                specialist_context["catalog"] = catalog
+                stac_count = len(catalog["scenes"]) if catalog["status"] == "available" else None
+                step_results["stac_discovery"] = {"scenes_discovered": stac_count, "truncated": catalog["truncated"]}
                 audit.log_step(
                     "STAC_Discovery", tool_name,
                     {"lat": lat, "lon": lon, "span": f"{tp['from_year']}-{tp['to_year']}"},
@@ -324,10 +352,18 @@ class OrbitalAgent:
                 # Handled below after all specialists complete
                 pass
 
-        # ── Evidence Fusion & Calibrated Confidence ──
-        confidence_pct, is_abstained, abstention_reason = calculate_calibrated_confidence(
-            optical_out or {}, sar_out, change_out
-        )
+            if on_step:
+                on_step("step_done", step_name, int((index + 1) * 95 / len(plan)))
+
+        # ── Evidence Fusion & Evidence quality score ──
+        if "evidence_fusion" in self.disabled:
+            confidence_pct = None
+            is_abstained = (change_out or optical_out or {}).get("status") != "success"
+            abstention_reason = "Evidence scoring disabled for this benchmark variant."
+        else:
+            confidence_pct, is_abstained, abstention_reason = calculate_calibrated_confidence(
+                optical_out or {}, sar_out, change_out
+            )
 
         # Determine overall data quality
         data_quality = "unknown"
@@ -340,6 +376,11 @@ class OrbitalAgent:
 
         # ── Text Synthesis — honest about data quality ──
         stac_count = step_results.get("stac_discovery", {}).get("scenes_discovered", 0)
+
+        if stac_count is None:
+            stac_count = "catalogue unavailable"
+        elif step_results.get("stac_discovery", {}).get("truncated"):
+            stac_count = f"at least {stac_count} (sample limit)"
 
         if change_out and change_out.get("status") == "success":
             metrics = change_out["metrics"]
@@ -365,15 +406,18 @@ class OrbitalAgent:
 
             text_response += (
                 f"#### **1. Quantitative Land-Cover Change Detection:**\n"
-                f"- **Total Area Changed:** **{metrics.get('total_changed_area_sq_km', 0)} km2** "
-                f"({metrics.get('total_change_percentage', 0)}% of monitored zone)\n"
+                f"- **Total Area Changed:** **{metrics['total_changed_area_sq_km']:.3f} km2** "
+                f"({metrics['total_change_percentage']:.1f}% of jointly observed area)\n"
             )
 
             if metrics.get('built_up_expansion_ha', 0) > 0:
                 text_response += f"- **Built-Up Expansion:** **+{metrics['built_up_expansion_ha']} hectares**\n"
             if metrics.get('vegetation_loss_ha', 0) > 0:
                 text_response += f"- **Vegetation Loss:** **-{metrics['vegetation_loss_ha']} hectares**\n"
-            if metrics.get('change_polygon_count', 0) > 0:
+            text_response += f"- **Joint valid coverage:** {metrics['valid_coverage_percentage']:.1f}% of the selected area\n"
+            if change_out.get("provenance", {}).get("vectorization_status") == "unavailable":
+                text_response += "- Change polygons unavailable. Area totals are from the raster mask.\n"
+            if (metrics.get('change_polygon_count') or 0) > 0:
                 text_response += f"- **Change Regions Detected:** **{metrics['change_polygon_count']} contiguous areas**\n"
 
             # Real index values
@@ -401,9 +445,10 @@ class OrbitalAgent:
             elif sar_out and sar_out.get("status") == "not_available":
                 text_response += f"- **SAR:** Not available — {sar_out.get('reason', 'Requires Earth Engine')}\n"
 
-            text_response += f"\n**Calibrated Confidence:** **{confidence_pct}%**\n"
+            if confidence_pct is not None:
+                text_response += f"\n**Evidence quality score:** **{confidence_pct}%**\n"
 
-        elif change_out and change_out.get("status") in ("not_available", "data_unavailable"):
+        elif change_out:
             text_response = (
                 f"### **Data Unavailable**\n\n"
                 f"**Target:** {loc_name} (`{lat:.4f} N, {lon:.4f} E`)\n\n"
@@ -431,13 +476,16 @@ class OrbitalAgent:
 
             text_response += (
                 f"- **STAC Scenes Discovered:** {stac_count}\n"
-                f"- **Calibrated Confidence:** **{confidence_pct}%**"
             )
+            if confidence_pct is not None:
+                text_response += f"- **Evidence quality score:** **{confidence_pct}%**"
 
         audit_trace = audit.export_trace(confidence_pct, is_abstained)
 
         return {
             "text": text_response,
+            "observation": {"location": {"lat": lat, "lon": lon, "name": loc_name},
+                            "year": selected_year, "from_year": tp["from_year"], "aoi": aoi_geojson},
             "confidence": confidence_pct,
             "abstained": is_abstained,
             "abstention_reason": abstention_reason,

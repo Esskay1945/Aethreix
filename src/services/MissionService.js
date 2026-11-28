@@ -5,16 +5,16 @@
  * events into the Athreix context via provided callbacks.
  */
 
-const API_BASE = 'http://127.0.0.1:8000';
+import { API_BASE, apiFetch } from './api.js';
 
 /**
  * Creates a mission on the backend and returns the mission object.
  */
-export async function createMission(query, location, aoi = null) {
-  const resp = await fetch(`${API_BASE}/api/mission`, {
+export async function createMission(query, location, aoi = null, selectedYear = 2024) {
+  const resp = await apiFetch(`/api/mission`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, location, aoi }),
+    body: JSON.stringify({ query, location, aoi, selectedYear }),
   });
   if (!resp.ok) throw new Error(`Mission creation failed: ${resp.status}`);
   return resp.json();
@@ -41,7 +41,7 @@ export function streamMission(missionId, callbacks) {
     onError = () => {},
   } = callbacks;
 
-  const eventSource = new EventSource(`${API_BASE}/api/mission/${missionId}/stream`);
+  const eventSource = new EventSource(`${API_BASE}/api/mission/${missionId}/stream`, { withCredentials: true });
 
   eventSource.addEventListener('mission_start', (e) => {
     const data = JSON.parse(e.data);
@@ -67,13 +67,30 @@ export function streamMission(missionId, callbacks) {
     eventSource.close();
   });
 
-  eventSource.onerror = (err) => {
+  eventSource.addEventListener('mission_error', e => {
+    eventSource.close();
+    onError(new Error(JSON.parse(e.data).message));
+  });
+
+  let disconnectTimer;
+  eventSource.onopen = () => clearTimeout(disconnectTimer);
+  eventSource.onerror = () => {
+    if (eventSource.readyState !== EventSource.CLOSED) {
+      clearTimeout(disconnectTimer);
+      disconnectTimer = setTimeout(() => {
+        eventSource.close();
+        onError(new Error('Lost the mission progress connection.'));
+      }, 15000);
+      return;
+    }
+    const err = new Error('Mission progress connection closed.');
     onError(err);
     eventSource.close();
   };
 
   // Return cleanup function
   return () => {
+    clearTimeout(disconnectTimer);
     eventSource.close();
   };
 }
@@ -82,7 +99,7 @@ export function streamMission(missionId, callbacks) {
  * Fetch EE tile URL for a given layer type.
  */
 export async function fetchEETileUrl(lat, lon, year, layerType = 'ndvi') {
-  const resp = await fetch(`${API_BASE}/api/ee/tiles`, {
+  const resp = await apiFetch(`/api/ee/tiles`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ lat, lon, year, layer_type: layerType }),
@@ -96,7 +113,7 @@ export async function fetchEETileUrl(lat, lon, year, layerType = 'ndvi') {
  * Fetch enhanced spectral indices (8 indices) from Earth Engine.
  */
 export async function fetchEnhancedIndices(lat, lon, year) {
-  const resp = await fetch(`${API_BASE}/api/ee/enhanced-indices`, {
+  const resp = await apiFetch(`/api/ee/enhanced-indices`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ lat, lon, year }),
@@ -109,9 +126,9 @@ export async function fetchEnhancedIndices(lat, lon, year) {
  * One-shot mission: create + stream + return results.
  * This is the main entry point for the ChatPanel.
  */
-export async function executeMission(query, location, aoi, callbacks) {
+export async function executeMission(query, location, aoi, callbacks, selectedYear) {
   try {
-    const mission = await createMission(query, location, aoi);
+    const mission = await createMission(query, location, aoi, selectedYear);
     const cleanup = streamMission(mission.id, callbacks);
     return { missionId: mission.id, cleanup };
   } catch (err) {

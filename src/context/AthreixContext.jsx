@@ -110,6 +110,10 @@ function reducer(state, action) {
       return { ...state, location: { ...state.location, address: action.payload } };
 
     // ── AOI ──
+    case 'SET_PIXEL_TARGET':
+      return { ...state, pixelTarget: action.payload };
+    case 'QUEUE_QUERY':
+      return { ...state, pendingQuery: action.payload, chatOpen: true };
     case 'SET_AOI':
       return { ...state, aoi: { ...state.aoi, ...action.payload } };
 
@@ -141,7 +145,7 @@ function reducer(state, action) {
 
     // ── Map Engine ──
     case 'SET_MAP_ENGINE':
-      return { ...state, mapEngine: action.payload };
+      return { ...state, mapEngine: action.payload, drawingMode: null };
 
     case 'SET_MAP_TYPE':
       return { ...state, mapType: action.payload };
@@ -216,21 +220,14 @@ function reducer(state, action) {
         ...state,
         activeMission: {
           ...state.activeMission,
-          steps: [...(state.activeMission.steps || []), action.payload],
+          steps: [...state.activeMission.steps.filter(s => s.name !== action.payload.name), action.payload],
         },
       };
 
-    case 'COMPLETE_MISSION':
-      return {
-        ...state,
-        activeMission: {
-          ...state.activeMission,
-          status: 'complete',
-          progress: 100,
-          results: action.payload,
-        },
-        missionHistory: [state.activeMission, ...state.missionHistory].slice(0, 50),
-      };
+    case 'COMPLETE_MISSION': {
+      const mission = { ...state.activeMission, status: 'complete', progress: 100, results: action.payload };
+      return { ...state, activeMission: mission, missionHistory: [mission, ...state.missionHistory].slice(0, 50) };
+    }
 
     case 'CLEAR_MISSION':
       return { ...state, activeMission: null };

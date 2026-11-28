@@ -12,13 +12,14 @@ import { useAthreix } from '../../context/AthreixContext.jsx';
  */
 export default function ReportGenerator() {
   const { state } = useAthreix();
-  const { activeMission, analysisResults, location, selectedYear } = state;
+  const { activeMission, analysisResults } = state;
   const [exporting, setExporting] = useState(false);
 
   const mission = activeMission;
   const results = mission?.results || analysisResults;
 
-  if (!results) return null;
+  if (!results?.observation) return null;
+  const { location, year: selectedYear } = results.observation;
 
   const downloadFile = (content, filename, mimeType) => {
     const blob = new Blob([content], { type: mimeType });
@@ -41,6 +42,8 @@ export default function ReportGenerator() {
         exported_at: new Date().toISOString(),
         location: { lat: location.lat, lon: location.lon, name: location.name },
         year: selectedYear,
+        baseline_year: results.observation.from_year,
+        aoi: results.observation.aoi,
       },
       analysis: results,
     };
@@ -72,7 +75,8 @@ export default function ReportGenerator() {
       ``,
       `**Generated:** ${new Date().toISOString()}`,
       `**Location:** ${location.name || 'Unknown'} (${location.lat.toFixed(4)}°N, ${location.lon.toFixed(4)}°E)`,
-      `**Year:** ${selectedYear}`,
+      `**Target year:** ${selectedYear}`,
+      `**Baseline year:** ${results.observation.from_year ?? "Unavailable"}`,
       `**Data Quality:** ${meta.data_quality || 'unknown'}`,
       `**Specialists:** ${(meta.specialists_invoked || []).join(', ')}`,
       ``,

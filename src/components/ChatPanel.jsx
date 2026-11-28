@@ -14,7 +14,7 @@ const SUGGESTIONS = [
 ];
 
 export default function ChatPanel() {
-  const { state, dispatch, sendMessage, addAIMessage, startMission, updateMissionStep, completeMission } = useAthreix();
+  const { state, dispatch, sendMessage, startMission, updateMissionStep, completeMission } = useAthreix();
   const { chatOpen, messages, isAnalyzing, location, selectedYear } = state;
   const [inputText, setInputText] = useState('');
   const [imageFile, setImageFile] = useState(null);
@@ -23,14 +23,18 @@ export default function ChatPanel() {
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
 
+  const subscription = useRef(null);
+  useEffect(() => () => subscription.current?.(), []);
+
   // Handle image upload and base64 conversion
   const handleImageUpload = (e) => {
     const file = e.target.files[0];
     if (file) {
+      setImageBase64(null);
       setImageFile(file);
       const reader = new FileReader();
       reader.onloadend = () => {
-        setImageBase64(reader.result);
+        if (fileInputRef.current?.files[0] === file) setImageBase64(reader.result);
       };
       reader.readAsDataURL(file);
     }
@@ -63,15 +67,15 @@ export default function ChatPanel() {
       'sar', 'radar', 'structure', 'infrastructure', 'analyze', 'analysis',
       'compare', 'difference', 'history', 'since', 'between', 'satellite',
       'land cover', 'land use', 'spectral', 'multispectral', 'sentinel',
-      'detect', 'monitor', 'assessment', 'evaluate', 'crop', 'drought',
+      'detect', 'monitor', 'assessment', 'evaluate', 'crop', 'drought', 'location:',
     ];
     return analysisKeywords.some(kw => q.includes(kw));
   }, []);
 
   // Handle query submission — routes through mission or LLM depending on intent
   const handleSend = useCallback(
-    async (textToSend) => {
-      const text = (textToSend || inputText).trim();
+    async (textToSend, target) => {
+      const text = (textToSend || inputText).trim() || (imageBase64 ? "Read the embedded GPS coordinates from this image." : "");
       if (!text || isAnalyzing) return;
 
       setInputText('');
@@ -91,7 +95,8 @@ export default function ChatPanel() {
         },
       });
 
-      const context = { location, selectedYear, image_base64: imageBase64 };
+      const missionLocation = target || (state.aoi?.center ? { ...state.aoi.center, name: "Selected AOI" } : location);
+      const context = { location: missionLocation, selectedYear, aoi: target ? null : state.aoi, image_base64: imageBase64 };
       const currentImage = imageBase64;
       if (currentImage) clearImage();
 
@@ -132,13 +137,14 @@ export default function ChatPanel() {
           const { executeMission } = await import('../services/MissionService.js');
 
           // Start a mission — updates the mission tracker UI
-          const missionId = startMission(text, state.aoi);
+          startMission(text, context.aoi);
+          dispatch({ type: "CLEAR_CHANGE_MASK" });
           dispatch({
             type: 'UPDATE_LAST_MESSAGE',
             payload: { text: '🛰️ **Mission initiated** — running satellite analysis pipeline...\n\n', isStreaming: true },
           });
 
-          const missionResult = await executeMission(text, location, state.aoi?.geometry, {
+          const missionResult = await executeMission(text, missionLocation, context.aoi?.geometry, {
             onStepStart: (data) => {
               updateMissionStep({ name: data.name, status: 'running', data_quality: data.data_quality });
               dispatch({ type: 'UPDATE_MISSION_PROGRESS', payload: { progress: data.progress } });
@@ -153,6 +159,7 @@ export default function ChatPanel() {
             onComplete: (data) => {
               const result = data.result;
               completeMission(result);
+              dispatch({ type: "SET_ANALYSIS_RESULTS", payload: result });
 
               // Update chat with the full analysis report
               dispatch({
@@ -166,7 +173,9 @@ export default function ChatPanel() {
                     confidence: result.confidence || 0,
                     sources: result.agent_metadata?.specialists_invoked || [],
                     data_quality: result.agent_metadata?.data_quality || 'unknown',
-                    fusionUsed: true,
+                    fusionUsed: result.sar_verification?.status === "success" && result.optical_findings?.data_quality === "real_multispectral",
+                    metrics: result.quantitative_metrics, audit_trail: result.audit_trail,
+                    abstained: result.abstained, abstention_reason: result.abstention_reason,
                     geojson_mask: result.geojson_mask,
                   },
                 },
@@ -180,39 +189,15 @@ export default function ChatPanel() {
               dispatch({ type: 'SET_ANALYZING', payload: false });
             },
             onError: (err) => {
-              // Fallback to direct ORBITAL query
-              runAnalysis(text, context).then(fallbackRes => {
-                dispatch({
-                  type: 'UPDATE_LAST_MESSAGE',
-                  payload: { text: fallbackRes.text, evidence: fallbackRes.evidence, isStreaming: false },
-                });
-                if (fallbackRes.evidence?.geojson_mask) {
-                  dispatch({ type: 'SET_CHANGE_MASK', payload: fallbackRes.evidence.geojson_mask });
-                }
-              }).catch(() => {
-                dispatch({
-                  type: 'UPDATE_LAST_MESSAGE',
-                  payload: { text: 'Mission failed. Unable to reach satellite intelligence server.', isStreaming: false },
-                });
-              }).finally(() => {
-                dispatch({ type: 'SET_ANALYZING', payload: false });
-              });
+              dispatch({ type: 'UPDATE_MISSION_PROGRESS', payload: { status: 'failed' } });
+              dispatch({ type: 'UPDATE_LAST_MESSAGE', payload: { text: err.message || 'Mission unavailable.', isStreaming: false } });
+              dispatch({ type: 'SET_ANALYZING', payload: false });
             },
-          });
+          }, selectedYear);
+          subscription.current = missionResult?.cleanup;
         } catch (err) {
-          // Final fallback
-          try {
-            const fallbackRes = await runAnalysis(text, context);
-            dispatch({
-              type: 'UPDATE_LAST_MESSAGE',
-              payload: { text: fallbackRes.text, evidence: fallbackRes.evidence, isStreaming: false },
-            });
-          } catch {
-            dispatch({
-              type: 'UPDATE_LAST_MESSAGE',
-              payload: { text: 'Analysis unavailable. Check server connection.', isStreaming: false },
-            });
-          }
+          dispatch({ type: 'UPDATE_MISSION_PROGRESS', payload: { status: 'failed' } });
+          dispatch({ type: 'UPDATE_LAST_MESSAGE', payload: { text: err.message, isStreaming: false } });
           dispatch({ type: 'SET_ANALYZING', payload: false });
         }
         return;
@@ -228,57 +213,30 @@ export default function ChatPanel() {
         });
       };
 
-      const onDone = (fullText) => {
-        dispatch({
-          type: 'UPDATE_LAST_MESSAGE',
-          payload: {
-            text: fullText,
-            isStreaming: false,
-            evidence: {
-              type: 'groq_geoint',
-              model: 'Llama-3.3-70B',
-              confidence: 96,
-              sources: [
-                'Groq GEOINT Core',
-                selectedYear >= 2015 ? 'Sentinel-2 L2A (10m)' : 'Landsat / NASA GIBS Archive',
-                'Esri High-Res Aerial',
-              ],
-              fusionUsed: true,
-            },
-          },
-        });
+      const onDone = (fullText, model) => {
+        dispatch({ type: 'UPDATE_LAST_MESSAGE', payload: {
+          text: fullText, isStreaming: false,
+          evidence: { type: 'conversation', model, sources: ['Map coordinates and selected year'] }
+        } });
         dispatch({ type: 'SET_ANALYZING', payload: false });
       };
-
-      const onError = async (err) => {
-        console.warn('Groq stream fallback triggered:', err?.message);
-        try {
-          const fallbackRes = await runAnalysis(text, context);
-          dispatch({
-            type: 'UPDATE_LAST_MESSAGE',
-            payload: { text: fallbackRes.text, evidence: fallbackRes.evidence, isStreaming: false },
-          });
-          if (fallbackRes.evidence?.location_match) {
-            const { lat, lon, name } = fallbackRes.evidence.location_match;
-            dispatch({ type: 'FLY_TO', payload: { lat, lon, name } });
-          }
-          if (fallbackRes.evidence?.geojson_mask) {
-            dispatch({ type: 'SET_CHANGE_MASK', payload: fallbackRes.evidence.geojson_mask });
-          }
-        } catch {
-          dispatch({
-            type: 'UPDATE_LAST_MESSAGE',
-            payload: { text: `Unable to reach intelligence server. Target: ${location.lat.toFixed(4)}°N, ${location.lon.toFixed(4)}°E`, isStreaming: false },
-          });
-        } finally {
-          dispatch({ type: 'SET_ANALYZING', payload: false });
-        }
+      const onError = err => {
+        dispatch({ type: 'UPDATE_LAST_MESSAGE', payload: { text: err.message, isStreaming: false } });
+        dispatch({ type: 'SET_ANALYZING', payload: false });
       };
 
       streamMistralResponse(text, context, onToken, onDone, onError);
     },
     [inputText, imageBase64, isAnalyzing, sendMessage, dispatch, location, selectedYear, startMission, updateMissionStep, completeMission, isAnalysisQuery, state.aoi]
   );
+
+  useEffect(() => {
+    if (state.pendingQuery && !isAnalyzing) {
+      const { text, location } = state.pendingQuery;
+      dispatch({ type: 'QUEUE_QUERY', payload: null });
+      handleSend(text, location);
+    }
+  }, [state.pendingQuery, isAnalyzing, handleSend, dispatch]);
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {

@@ -34,7 +34,7 @@ export default function MissionTracker() {
         <div className="mission-tracker-title">
           <div className={`mission-status-dot ${isComplete ? 'complete' : isRunning ? 'running' : 'idle'}`} />
           <span className="mission-label">
-            {isComplete ? 'Mission Complete' : isRunning ? 'Mission Active' : 'Mission'}
+            {isComplete ? 'Mission Complete' : isRunning ? 'Mission Active' : 'Mission interrupted'}
           </span>
         </div>
         <div className="mission-tracker-actions">
@@ -45,7 +45,7 @@ export default function MissionTracker() {
           >
             {minimized ? '△' : '▽'}
           </button>
-          {isComplete && (
+          {!isRunning && (
             <button
               className="mission-close-btn"
               onClick={() => dispatch({ type: 'CLEAR_MISSION' })}
@@ -125,7 +125,7 @@ export default function MissionTracker() {
           {isComplete && activeMission.results && (
             <div className="mission-result-summary">
               <div className="confidence-badge">
-                <span className="confidence-label">Confidence</span>
+                <span className="confidence-label">Evidence quality</span>
                 <span className="confidence-value">{activeMission.results.confidence || 0}%</span>
               </div>
               <div className="data-quality-badge">

@@ -1,714 +1,277 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { importLibrary, setOptions } from '@googlemaps/js-api-loader';
 import { useAthreix } from '../context/AthreixContext.jsx';
+import { apiFetch } from '../services/api.js';
+import { CURRENT_YEAR, ESRI_IMAGERY, historicalImagery } from '../services/imagery.js';
 
-/**
- * GoogleMapViewer — Primary Map Renderer
- * 
- * This is the main navigation/context layer. All hard-coded fake analysis zones
- * have been removed. Real analysis overlays come from the backend as GeoJSON.
- */
+const mapKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY;
+if (mapKey) setOptions({ key: mapKey, v: 'weekly' });
+
+const AOI_STYLE = { color: '#00e5ff', weight: 2, fillOpacity: 0.18 };
+const SPECTRAL_LAYERS = { ndvi: 'ndvi', ndwi: 'ndwi', ndbi: 'ndbi', sar: 'sar_vv' };
+
 export default function GoogleMapViewer() {
   const mapContainerRef = useRef(null);
-  const mapInstanceRef = useRef(null);
-  const leafletMapRef = useRef(null);
-  const overlaysRef = useRef([]); // Real GeoJSON overlays from backend
-  const drawingManagerRef = useRef(null);
-  const drawnShapesRef = useRef([]);
-  const measureMarkersRef = useRef([]);
-  const measurePolylineRef = useRef(null);
-  const aoiShapeRef = useRef(null);
-
-  const [engineType, setEngineType] = useState('google');
+  const { state, dispatch, setAOI } = useAthreix();
+  const { drawingMode, aoi, cameraAction, flyToTrigger, mapType, activeLayers, analysisLayers,
+    layerOpacities, selectedYear, location, activeChangeMaskGeoJSON, showChangeMask, measurements } = state;
+  const historical = selectedYear < CURRENT_YEAR && mapType !== 'roadmap' && mapType !== 'terrain'
+    ? historicalImagery(selectedYear) : null;
+  const latestMeasurement = measurements.at(-1);
+  const initial = useRef(location);
+  const [engine, setEngine] = useState(null);
+  const [points, setPoints] = useState([]);
+  const [radius, setRadius] = useState(1000);
   const [activeFeatureInfo, setActiveFeatureInfo] = useState(null);
-  const [currentTilt, setCurrentTilt] = useState(45);
   const [contextMenu, setContextMenu] = useState(null);
+  const [layerStatus, setLayerStatus] = useState('');
+  const [archiveStatus, setArchiveStatus] = useState('');
+  const isGoogle = engine?.kind === 'google';
 
-  const { state, dispatch, setAOI, clearAOI } = useAthreix();
-  const {
-    flyToTrigger,
-    cameraAction,
-    mapType,
-    activeLayers,
-    analysisLayers,
-    location,
-    activeChangeMaskGeoJSON,
-    showChangeMask,
-    drawingMode,
-    aoi,
-  } = state;
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // INIT: Google Maps with Leaflet fallback
-  // ═══════════════════════════════════════════════════════════════════════════
   useEffect(() => {
-    if (!mapContainerRef.current) return;
-
-    const initGoogleMap = () => {
-      try {
-        if (!window.google || !window.google.maps) {
-          throw new Error('Google Maps script not ready');
-        }
-
-        const initialCenter = { lat: 20.5937, lng: 78.9629 }; // India
-
-        const map = new window.google.maps.Map(mapContainerRef.current, {
-          center: initialCenter,
-          zoom: 5,
-          tilt: 0,
-          heading: 0,
-          mapTypeId: 'hybrid',
-          disableDefaultUI: true,
-          gestureHandling: 'greedy',
-          mapTypeControl: false,
-          streetViewControl: false,
-          fullscreenControl: false,
-          zoomControl: false,
-          styles: [
-            { featureType: 'poi', stylers: [{ visibility: 'off' }] },
-          ],
-        });
-
-        mapInstanceRef.current = map;
-        setEngineType('google');
-
-        // Track camera position
-        map.addListener('center_changed', () => {
-          const center = map.getCenter();
-          if (center) {
-            const zoom = map.getZoom();
-            const alt = Math.round(40000000 / Math.pow(2, zoom));
-            dispatch({
-              type: 'SET_LOCATION',
-              payload: {
-                lat: center.lat(),
-                lon: center.lng(),
-                cameraAlt: alt,
-              },
-            });
-          }
-        });
-
-        // Left click — set location
-        map.addListener('click', (e) => {
-          setContextMenu(null);
-          if (e.latLng) {
-            dispatch({
-              type: 'SET_LOCATION',
-              payload: {
-                lat: e.latLng.lat(),
-                lon: e.latLng.lng(),
-              },
-            });
-          }
-        });
-
-        // Right click — context menu with reverse geocode
-        map.addListener('rightclick', (e) => {
-          if (e.latLng) {
-            setContextMenu({
-              x: e.domEvent.clientX,
-              y: e.domEvent.clientY,
-              lat: e.latLng.lat(),
-              lon: e.latLng.lng(),
-            });
-          }
-        });
-
-      } catch (err) {
-        console.warn('Google Maps fallback to Leaflet:', err);
-        initLeafletFallback();
-      }
-    };
-
-    const initLeafletFallback = () => {
-      if (!window.L || !mapContainerRef.current) return;
-
-      mapContainerRef.current.innerHTML = '';
-
-      const lmap = window.L.map(mapContainerRef.current, {
-        center: [20.5937, 78.9629],
-        zoom: 5,
-        zoomControl: false,
-        attributionControl: false,
-      });
-
-      const satelliteLayer = window.L.tileLayer(
-        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-        { maxZoom: 19 }
-      ).addTo(lmap);
-
-      const labelsLayer = window.L.tileLayer(
-        'https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}@2x.png',
-        { subdomains: 'abcd', maxZoom: 19, opacity: 0.95 }
-      ).addTo(lmap);
-
-      const roadsLayer = window.L.tileLayer(
-        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
-        { maxZoom: 19, opacity: 0.85 }
-      ).addTo(lmap);
-
-      leafletMapRef.current = {
-        map: lmap,
-        satelliteLayer,
-        labelsLayer,
-        roadsLayer,
-        vectorLayers: [],
-      };
-
-      setEngineType('leaflet');
-
-      lmap.on('move', () => {
-        const center = lmap.getCenter();
-        const zoom = lmap.getZoom();
-        const alt = Math.round(40000000 / Math.pow(2, zoom));
-        dispatch({
-          type: 'SET_LOCATION',
-          payload: {
-            lat: center.lat,
-            lon: center.lng,
-            cameraAlt: alt,
-          },
-        });
-      });
-    };
-
-    window.gm_authFailure = () => {
-      initLeafletFallback();
-    };
-
-    if (window.google?.maps) {
-      initGoogleMap();
+    const element = mapContainerRef.current;
+    let disposed = false;
+    let mounted;
+    const { lat, lon, cameraAlt } = initial.current;
+    const zoom = Math.max(2, Math.min(19, Math.round(Math.log2(40000000 / cameraAlt))));
+    function mountLeaflet() {
+      if (disposed || mounted?.kind === 'leaflet') return;
+      mounted?.dispose();
+      element.replaceChildren();
+      const map = L.map(element, { zoomControl: false, maxZoom: 19 }).setView([lat, lon], zoom);
+      mounted = { kind: 'leaflet', map, dispose: () => map.remove() };
+      setEngine(mounted);
+    }
+    const previousAuthFailure = window.gm_authFailure;
+    window.gm_authFailure = mountLeaflet;
+    if (mapKey) {
+      importLibrary('maps').then(({ Map }) => {
+        if (disposed || mounted) return;
+        const map = new Map(element, { center: { lat, lng: lon }, zoom, mapTypeId: 'hybrid',
+          disableDefaultUI: true, gestureHandling: 'greedy' });
+        mounted = { kind: 'google', map, dispose: () => window.google.maps.event.clearInstanceListeners(map) };
+        setEngine(mounted);
+      }).catch(mountLeaflet);
     } else {
-      const timer = setTimeout(() => {
-        if (window.google?.maps) {
-          initGoogleMap();
-        } else {
-          initLeafletFallback();
-        }
-      }, 500);
-      return () => clearTimeout(timer);
+      mountLeaflet();
     }
-  }, [dispatch]);
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // CAMERA ACTIONS
-  // ═══════════════════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (!cameraAction) return;
-
-    if (engineType === 'google' && mapInstanceRef.current) {
-      const map = mapInstanceRef.current;
-      switch (cameraAction.action) {
-        case 'zoomIn':
-          map.setZoom(map.getZoom() + 1);
-          break;
-        case 'zoomOut':
-          map.setZoom(map.getZoom() - 1);
-          break;
-        case 'toggleTilt': {
-          const nextTilt = currentTilt === 45 ? 0 : 45;
-          map.setTilt(nextTilt);
-          setCurrentTilt(nextTilt);
-          break;
-        }
-        case 'resetNorth':
-          map.setHeading(0);
-          break;
-        case 'fullscreen': {
-          const el = mapContainerRef.current;
-          if (document.fullscreenElement) {
-            document.exitFullscreen();
-          } else {
-            el?.requestFullscreen();
-          }
-          break;
-        }
-        default:
-          break;
-      }
-    } else if (engineType === 'leaflet' && leafletMapRef.current) {
-      const lmap = leafletMapRef.current.map;
-      switch (cameraAction.action) {
-        case 'zoomIn':
-          lmap.zoomIn();
-          break;
-        case 'zoomOut':
-          lmap.zoomOut();
-          break;
-        default:
-          break;
-      }
-    }
-  }, [cameraAction, engineType, currentTilt]);
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // FLY TO
-  // ═══════════════════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (!flyToTrigger) return;
-    const { lat, lon } = flyToTrigger;
-
-    if (engineType === 'google' && mapInstanceRef.current) {
-      const map = mapInstanceRef.current;
-      map.panTo({ lat, lng: lon });
-      map.setZoom(16);
-      map.setTilt(45);
-    } else if (engineType === 'leaflet' && leafletMapRef.current) {
-      const lmap = leafletMapRef.current.map;
-      lmap.flyTo([lat, lon], 16, { duration: 1.5 });
-    }
-  }, [flyToTrigger, engineType]);
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // MAP TYPE
-  // ═══════════════════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (engineType === 'google' && mapInstanceRef.current) {
-      mapInstanceRef.current.setMapTypeId(mapType);
-    }
-  }, [mapType, engineType]);
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // RENDER REAL GeoJSON FROM BACKEND (replaces hard-coded fake zones)
-  // ═══════════════════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (engineType !== 'google' || !mapInstanceRef.current || !window.google) return;
-
-    const map = mapInstanceRef.current;
-
-    // Clear previous overlays
-    overlaysRef.current.forEach((item) => {
-      if (item.setMap) item.setMap(null);
-    });
-    overlaysRef.current = [];
-
-    if (!activeChangeMaskGeoJSON || !showChangeMask) return;
-
-    // Render real GeoJSON features from the backend
-    const features = activeChangeMaskGeoJSON.features || [];
-    features.forEach((feature) => {
-      const props = feature.properties || {};
-      const geometry = feature.geometry;
-      if (!geometry) return;
-
-      const changeColor = getChangeColor(props.change_type);
-
-      if (geometry.type === 'Polygon') {
-        const paths = geometry.coordinates[0].map(
-          (coord) => ({ lat: coord[1], lng: coord[0] })
-        );
-
-        const polygon = new window.google.maps.Polygon({
-          paths,
-          strokeColor: changeColor,
-          strokeOpacity: 0.9,
-          strokeWeight: 2.5,
-          fillColor: changeColor,
-          fillOpacity: 0.25,
-          map,
-        });
-
-        polygon.addListener('click', () => {
-          setActiveFeatureInfo({
-            ...props,
-            color: changeColor,
-          });
-        });
-
-        overlaysRef.current.push(polygon);
-      }
-    });
-
-    // Fit map to the GeoJSON extent
-    if (activeChangeMaskGeoJSON.bbox) {
-      const [minLon, minLat, maxLon, maxLat] = activeChangeMaskGeoJSON.bbox;
-      const bounds = new window.google.maps.LatLngBounds(
-        { lat: minLat, lng: minLon },
-        { lat: maxLat, lng: maxLon }
-      );
-      map.fitBounds(bounds, { padding: 80 });
-    }
-  }, [activeChangeMaskGeoJSON, showChangeMask, engineType]);
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // EARTH ENGINE TILE OVERLAYS (NDVI, NDWI, NDBI, SAR)
-  // ═══════════════════════════════════════════════════════════════════════════
-  const eeTileOverlayRef = useRef(null);
-  const eeTileLayerNameRef = useRef(null);
-
-  useEffect(() => {
-    if (engineType !== 'google' || !mapInstanceRef.current || !window.google) return;
-
-    const map = mapInstanceRef.current;
-
-    // Remove previous EE tile overlay
-    if (eeTileOverlayRef.current) {
-      const idx = map.overlayMapTypes.indexOf(eeTileOverlayRef.current);
-      if (idx >= 0) map.overlayMapTypes.removeAt(idx);
-      eeTileOverlayRef.current = null;
-      eeTileLayerNameRef.current = null;
-    }
-
-    // Determine which analysis layer is active
-    const layerMapping = {
-      ndvi: 'ndvi',
-      ndwi: 'ndwi',
-      ndbi: 'ndbi',
-      sar: 'sar_vv',
-      vegetation: 'ndvi',
-      water: 'ndwi',
-      builtup: 'ndbi',
-    };
-
-    let activeEELayer = null;
-    for (const [key, eeType] of Object.entries(layerMapping)) {
-      if (analysisLayers[key]) {
-        activeEELayer = eeType;
-        break;
-      }
-    }
-
-    if (!activeEELayer) return;
-
-    // Fetch tile URL from backend
-    const fetchAndApplyTiles = async () => {
-      try {
-        const resp = await fetch('http://127.0.0.1:8000/api/ee/tiles', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            lat: location.lat,
-            lon: location.lon,
-            year: state.selectedYear || 2024,
-            layer_type: activeEELayer,
-          }),
-        });
-
-        if (!resp.ok) return;
-        const data = await resp.json();
-        if (data.status !== 'success' || !data.tile_url) return;
-
-        // Create ImageMapType from EE tile URL
-        const tileUrl = data.tile_url;
-        const eeMapType = new window.google.maps.ImageMapType({
-          getTileUrl: (coord, zoom) => {
-            return tileUrl.replace('{z}', zoom).replace('{x}', coord.x).replace('{y}', coord.y);
-          },
-          tileSize: new window.google.maps.Size(256, 256),
-          opacity: state.layerOpacities[activeEELayer] ?? 0.7,
-          name: `EE_${activeEELayer}`,
-        });
-
-        map.overlayMapTypes.push(eeMapType);
-        eeTileOverlayRef.current = eeMapType;
-        eeTileLayerNameRef.current = activeEELayer;
-      } catch (err) {
-        console.warn('Failed to load EE tiles:', err);
-      }
-    };
-
-    fetchAndApplyTiles();
-  }, [analysisLayers, engineType, location.lat, location.lon, state.selectedYear, state.layerOpacities]);
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // AOI DRAWING
-  // ═══════════════════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (engineType !== 'google' || !mapInstanceRef.current || !window.google) return;
-
-    const map = mapInstanceRef.current;
-    const google = window.google;
-
-    // Clear existing AOI shape
-    if (aoiShapeRef.current) {
-      aoiShapeRef.current.setMap(null);
-      aoiShapeRef.current = null;
-    }
-
-    if (!drawingMode || drawingMode.startsWith('measure_')) return;
-
-    // Set up drawing based on mode
-    const drawingListener = map.addListener('click', (e) => {
-      const lat = e.latLng.lat();
-      const lon = e.latLng.lng();
-
-      if (drawingMode === 'point') {
-        const marker = new google.maps.Marker({
-          position: e.latLng,
-          map,
-          icon: {
-            path: google.maps.SymbolPath.CIRCLE,
-            scale: 10,
-            fillColor: '#00e5ff',
-            fillOpacity: 0.8,
-            strokeColor: '#fff',
-            strokeWeight: 2,
-          },
-        });
-        aoiShapeRef.current = marker;
-        setAOI({
-          type: 'point',
-          geometry: { type: 'Point', coordinates: [lon, lat] },
-          center: { lat, lon },
-          area: 0,
-          perimeter: 0,
-        });
-        dispatch({ type: 'SET_DRAWING_MODE', payload: null });
-      } else if (drawingMode === 'radius') {
-        const radiusM = 1000; // Default 1 km
-        const circle = new google.maps.Circle({
-          center: e.latLng,
-          radius: radiusM,
-          strokeColor: '#00e5ff',
-          strokeOpacity: 0.9,
-          strokeWeight: 2,
-          fillColor: '#00e5ff',
-          fillOpacity: 0.15,
-          map,
-          editable: true,
-        });
-        aoiShapeRef.current = circle;
-
-        const updateAOI = () => {
-          const c = circle.getCenter();
-          const r = circle.getRadius();
-          setAOI({
-            type: 'radius',
-            geometry: {
-              type: 'Point',
-              coordinates: [c.lng(), c.lat()],
-              radius: r,
-            },
-            center: { lat: c.lat(), lon: c.lng() },
-            area: Math.PI * r * r,
-            perimeter: 2 * Math.PI * r,
-          });
-        };
-
-        circle.addListener('radius_changed', updateAOI);
-        circle.addListener('center_changed', updateAOI);
-        updateAOI();
-        dispatch({ type: 'SET_DRAWING_MODE', payload: null });
-      }
-    });
-
-    // Rectangle drawing
-    if (drawingMode === 'rectangle') {
-      const dm = new google.maps.drawing.DrawingManager({
-        drawingMode: google.maps.drawing.OverlayType.RECTANGLE,
-        drawingControl: false,
-        rectangleOptions: {
-          strokeColor: '#00e5ff',
-          strokeOpacity: 0.9,
-          strokeWeight: 2,
-          fillColor: '#00e5ff',
-          fillOpacity: 0.15,
-          editable: true,
-        },
-      });
-      dm.setMap(map);
-      drawingManagerRef.current = dm;
-
-      google.maps.event.addListener(dm, 'rectanglecomplete', (rect) => {
-        dm.setMap(null);
-        aoiShapeRef.current = rect;
-        const bounds = rect.getBounds();
-        const ne = bounds.getNorthEast();
-        const sw = bounds.getSouthWest();
-        setAOI({
-          type: 'rectangle',
-          geometry: {
-            type: 'Polygon',
-            coordinates: [[
-              [sw.lng(), sw.lat()],
-              [ne.lng(), sw.lat()],
-              [ne.lng(), ne.lat()],
-              [sw.lng(), ne.lat()],
-              [sw.lng(), sw.lat()],
-            ]],
-          },
-          center: {
-            lat: (ne.lat() + sw.lat()) / 2,
-            lon: (ne.lng() + sw.lng()) / 2,
-          },
-          area: google.maps.geometry?.spherical?.computeArea(
-            [ne, { lat: ne.lat(), lng: sw.lng() }, sw, { lat: sw.lat(), lng: ne.lng() }]
-          ) || 0,
-        });
-        dispatch({ type: 'SET_DRAWING_MODE', payload: null });
-      });
-
-      return () => {
-        dm.setMap(null);
-        google.maps.event.removeListener(drawingListener);
-      };
-    }
-
-    // Polygon drawing
-    if (drawingMode === 'polygon') {
-      const dm = new google.maps.drawing.DrawingManager({
-        drawingMode: google.maps.drawing.OverlayType.POLYGON,
-        drawingControl: false,
-        polygonOptions: {
-          strokeColor: '#00e5ff',
-          strokeOpacity: 0.9,
-          strokeWeight: 2,
-          fillColor: '#00e5ff',
-          fillOpacity: 0.15,
-          editable: true,
-        },
-      });
-      dm.setMap(map);
-      drawingManagerRef.current = dm;
-
-      google.maps.event.addListener(dm, 'polygoncomplete', (poly) => {
-        dm.setMap(null);
-        aoiShapeRef.current = poly;
-        const path = poly.getPath().getArray();
-        const coords = path.map((p) => [p.lng(), p.lat()]);
-        coords.push(coords[0]); // close ring
-
-        setAOI({
-          type: 'polygon',
-          geometry: {
-            type: 'Polygon',
-            coordinates: [coords],
-          },
-          center: {
-            lat: path.reduce((s, p) => s + p.lat(), 0) / path.length,
-            lon: path.reduce((s, p) => s + p.lng(), 0) / path.length,
-          },
-          area: google.maps.geometry?.spherical?.computeArea(path) || 0,
-        });
-        dispatch({ type: 'SET_DRAWING_MODE', payload: null });
-      });
-
-      return () => {
-        dm.setMap(null);
-        google.maps.event.removeListener(drawingListener);
-      };
-    }
-
     return () => {
-      google.maps.event.removeListener(drawingListener);
+      disposed = true;
+      window.gm_authFailure = previousAuthFailure;
+      mounted?.dispose();
     };
-  }, [drawingMode, engineType, dispatch, setAOI]);
+  }, []);
 
-  // ═══════════════════════════════════════════════════════════════════════════
-  // RENDER AOI SHAPE FROM STATE
-  // ═══════════════════════════════════════════════════════════════════════════
   useEffect(() => {
-    if (engineType !== 'google' || !mapInstanceRef.current || !window.google) return;
-    if (aoiShapeRef.current) return; // Already rendered by drawing
-
-    if (!aoi.geometry) return;
-
-    const map = mapInstanceRef.current;
-    const google = window.google;
-
-    if (aoi.type === 'radius' && aoi.geometry.radius) {
-      const circle = new google.maps.Circle({
-        center: { lat: aoi.geometry.coordinates[1], lng: aoi.geometry.coordinates[0] },
-        radius: aoi.geometry.radius,
-        strokeColor: '#00e5ff',
-        strokeOpacity: 0.9,
-        strokeWeight: 2,
-        fillColor: '#00e5ff',
-        fillOpacity: 0.15,
-        map,
-      });
-      aoiShapeRef.current = circle;
-    } else if (aoi.geometry.type === 'Polygon') {
-      const paths = aoi.geometry.coordinates[0].map(
-        (coord) => ({ lat: coord[1], lng: coord[0] })
-      );
-      const polygon = new google.maps.Polygon({
-        paths,
-        strokeColor: '#00e5ff',
-        strokeOpacity: 0.9,
-        strokeWeight: 2,
-        fillColor: '#00e5ff',
-        fillOpacity: 0.15,
-        map,
-      });
-      aoiShapeRef.current = polygon;
+    if (!engine) return;
+    const { map } = engine;
+    const update = () => {
+      const center = map.getCenter();
+      const lat = isGoogle ? center.lat() : center.lat;
+      const lon = wrapLongitude(isGoogle ? center.lng() : center.lng);
+      dispatch({ type: 'SET_LOCATION', payload: { lat, lon, cameraAlt: Math.round(40000000 / 2 ** map.getZoom()) } });
+    };
+    const menu = event => {
+      const point = readPoint(event, isGoogle);
+      const pointer = isGoogle ? event.domEvent : event.originalEvent;
+      if (point && pointer) setContextMenu({ lat: point[1], lon: point[0], x: pointer.clientX, y: pointer.clientY });
+    };
+    if (isGoogle) {
+      const listeners = [map.addListener('idle', update), map.addListener('rightclick', menu)];
+      return () => listeners.forEach(listener => listener.remove());
     }
-  }, [aoi, engineType]);
+    map.on('moveend', update).on('contextmenu', menu);
+    return () => { map.off('moveend', update).off('contextmenu', menu); };
+  }, [engine, isGoogle, dispatch]);
 
-  // ═══════════════════════════════════════════════════════════════════════════
-  // CONTEXT MENU ACTIONS
-  // ═══════════════════════════════════════════════════════════════════════════
-  const handleContextAction = useCallback(async (action) => {
+  useEffect(() => {
+    if (!engine || !cameraAction) return;
+    const { map } = engine;
+    if (cameraAction.action === 'zoomIn') map.setZoom(map.getZoom() + 1);
+    if (cameraAction.action === 'zoomOut') map.setZoom(map.getZoom() - 1);
+    if (cameraAction.action === 'fullscreen') {
+      if (document.fullscreenElement) document.exitFullscreen?.();
+      else mapContainerRef.current.requestFullscreen?.();
+    }
+  }, [engine, cameraAction]);
+
+  useEffect(() => {
+    if (!engine || !flyToTrigger) return;
+    const { lat, lon } = flyToTrigger;
+    if (isGoogle) {
+      engine.map.panTo({ lat, lng: lon });
+      engine.map.setZoom(16);
+    } else engine.map.flyTo([lat, lon], 16);
+  }, [engine, isGoogle, flyToTrigger]);
+
+  const archiveUrl = historical?.url;
+  useEffect(() => {
+    if (!engine) return;
+    const { map } = engine;
+    setArchiveStatus('');
+    if (isGoogle) {
+      if (archiveUrl) {
+        const archive = new window.google.maps.ImageMapType({
+          getTileUrl: (tile, zoom) => tileUrlAt(archiveUrl, tile, zoom),
+          tileSize: new window.google.maps.Size(256, 256), maxZoom: 9, name: 'NASA GIBS',
+        });
+        map.mapTypes.set('archive', archive);
+        map.setMapTypeId('archive');
+      } else map.setMapTypeId(mapType);
+      return;
+    }
+    const street = mapType === 'roadmap' || mapType === 'terrain';
+    const url = archiveUrl || (street ? 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' : ESRI_IMAGERY);
+    const base = L.tileLayer(url, { maxNativeZoom: archiveUrl ? 9 : 19, maxZoom: 19,
+      attribution: archiveUrl ? 'NASA GIBS' : street ? '© OpenStreetMap contributors' : 'Esri World Imagery' }).addTo(map);
+    const context = [];
+    if (!street && mapType === 'hybrid' && activeLayers.labels) context.push(L.tileLayer(
+      'https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}@2x.png',
+      { attribution: '© CARTO, © OpenStreetMap contributors', maxZoom: 19 }).addTo(map));
+    if (!street && mapType === 'hybrid' && activeLayers.roads) context.push(L.tileLayer(
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+      { attribution: 'Esri', maxZoom: 19 }).addTo(map));
+    if (archiveUrl) base.on('tileerror', () => setArchiveStatus('Some archive tiles unavailable'));
+    return () => [base, ...context].forEach(layer => layer.remove());
+  }, [engine, isGoogle, archiveUrl, mapType, activeLayers.labels, activeLayers.roads]);
+
+  useEffect(() => {
+    setPoints([]);
+  }, [drawingMode, engine]);
+
+  useEffect(() => {
+    if (!engine) return;
+    const { map } = engine;
+    const click = event => {
+      setContextMenu(null);
+      const point = readPoint(event, isGoogle);
+      if (!point) return;
+      if (!drawingMode) {
+        dispatch({ type: 'SET_LOCATION', payload: { lat: point[1], lon: point[0], name: 'Selected point' } });
+      } else if (drawingMode === 'point' || drawingMode === 'radius') {
+        setAOI(makeAOI(drawingMode, [point], Math.max(10, Math.min(100000, Number(radius) || 1000))));
+        dispatch({ type: 'SET_DRAWING_MODE', payload: null });
+      } else {
+        setPoints(existing => [...existing, point]);
+      }
+    };
+    if (isGoogle) {
+      const subscription = map.addListener('click', click);
+      return () => subscription.remove();
+    }
+    map.on('click', click);
+    return () => { map.off('click', click); };
+  }, [engine, isGoogle, drawingMode, dispatch, setAOI, radius]);
+
+  useEffect(() => {
+    if (drawingMode === 'rectangle' && points.length === 2) {
+      const result = makeAOI('rectangle', points, radius);
+      if (result.area > 0) setAOI(result);
+      dispatch({ type: 'SET_DRAWING_MODE', payload: null });
+    }
+  }, [drawingMode, points, radius, setAOI, dispatch]);
+
+  const minimum = drawingMode === 'measure_distance' ? 2 : 3;
+  const canFinish = ['polygon', 'measure_area', 'measure_distance'].includes(drawingMode) && points.length >= minimum;
+  const finishDrawing = () => {
+    if (drawingMode === 'measure_distance') {
+      const value = points.slice(1).reduce((sum, p, i) => sum + L.latLng(points[i][1], points[i][0]).distanceTo([p[1], p[0]]), 0);
+      dispatch({ type: 'ADD_MEASUREMENT', payload: { type: drawingMode, points, value } });
+    } else {
+      const polygon = makeAOI('polygon', points, radius);
+      if (polygon.area <= 0) return;
+      if (drawingMode === 'measure_area') dispatch({ type: 'ADD_MEASUREMENT', payload: { type: drawingMode, points, value: polygon.area } });
+      else setAOI(polygon);
+    }
+    dispatch({ type: 'SET_DRAWING_MODE', payload: null });
+  };
+  const drawingHint = drawingMode === 'point' || drawingMode === 'radius' ? 'Click the map to place the AOI'
+    : drawingMode === 'rectangle' ? 'Click two opposite corners' : 'Click vertices, then select Finish';
+
+  useEffect(() => {
+    if (!engine) return;
+    const layers = [];
+    if (aoi.geometry) layers.push(drawGeometry(engine, aoi.geometry, AOI_STYLE));
+    const draft = drawingMode ? points : latestMeasurement?.points;
+    if (draft?.length) layers.push(drawGeometry(engine, draft.length === 1
+      ? { type: 'Point', coordinates: draft[0] }
+      : { type: 'LineString', coordinates: latestMeasurement?.type === 'measure_area' && !drawingMode ? [...draft, draft[0]] : draft }, AOI_STYLE));
+    return () => layers.forEach(remove => remove());
+  }, [engine, aoi.geometry, points, drawingMode, latestMeasurement]);
+
+  useEffect(() => {
+    setActiveFeatureInfo(null);
+    if (!engine || !showChangeMask || !activeChangeMaskGeoJSON) return;
+    const layers = (activeChangeMaskGeoJSON.features || []).filter(feature => feature.geometry).map(feature => {
+      const props = feature.properties || {};
+      const color = getChangeColor(props.change_type);
+      return drawGeometry(engine, feature.geometry, { color, weight: 2, fillOpacity: 0.25 },
+        () => setActiveFeatureInfo({ ...props, color }));
+    });
+    return () => layers.forEach(remove => remove());
+  }, [engine, showChangeMask, activeChangeMaskGeoJSON]);
+
+  useEffect(() => {
+    if (!engine) return;
+    const selected = Object.keys(SPECTRAL_LAYERS).filter(key => analysisLayers[key]);
+    setLayerStatus('');
+    if (!selected.length) return;
+    const controller = new AbortController();
+    const layers = [];
+    const timer = setTimeout(() => {
+      const center = aoi.center || location;
+      Promise.all(selected.map(async key => {
+        try {
+          const response = await apiFetch('/api/ee/tiles', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+            body: JSON.stringify({ lat: center.lat, lon: center.lon, year: selectedYear,
+              layer_type: SPECTRAL_LAYERS[key], aoi: aoi.geometry }),
+          });
+          const data = await response.json();
+          if (controller.signal.aborted) return;
+          if (data.status !== 'success') throw new Error('No tiles');
+          const opacity = layerOpacities[key] ?? 0.7;
+          layers.push(addOverlay(engine, data.tile_url, opacity));
+        } catch {
+          if (!controller.signal.aborted) setLayerStatus('Some spectral layers unavailable');
+        }
+      }));
+    }, 350);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      layers.forEach(remove => remove());
+    };
+  }, [engine, analysisLayers, layerOpacities, selectedYear, aoi, location.lat, location.lon]);
+
+  const handleContextAction = async action => {
     const { lat, lon } = contextMenu;
     setContextMenu(null);
-
-    switch (action) {
-      case 'reverse_geocode': {
-        dispatch({ type: 'SET_LOCATION', payload: { lat, lon } });
-        // Reverse geocode via Nominatim
-        try {
-          const resp = await fetch(
-            `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&addressdetails=1&zoom=18`,
-            { headers: { 'User-Agent': 'Aethreix/2.0' } }
-          );
-          const data = await resp.json();
-          dispatch({
-            type: 'SET_REVERSE_GEOCODE',
-            payload: {
-              displayName: data.display_name,
-              ...data.address,
-            },
-          });
-          dispatch({ type: 'SET_LOCATION', payload: { name: data.display_name?.split(',')?.slice(0, 2)?.join(', ') } });
-        } catch {
-          /* silently fail */
+    if (action === 'set_aoi_point' || action === 'set_aoi_radius') {
+      setAOI(makeAOI(action === 'set_aoi_point' ? 'point' : 'radius', [[lon, lat]], 1000));
+    } else if (action === 'what_changed') {
+      dispatch({ type: 'QUEUE_QUERY', payload: { text: 'What changed at this point?', location: { lat, lon, name: 'Selected point' } } });
+    } else if (action === 'pixel_spectrum') {
+      dispatch({ type: 'SET_PIXEL_TARGET', payload: { lat, lon, year: selectedYear } });
+    } else if (action === 'copy_coords') {
+      navigator.clipboard?.writeText(`${lat.toFixed(6)}, ${lon.toFixed(6)}`);
+    } else if (action === 'reverse_geocode') {
+      dispatch({ type: 'SET_LOCATION', payload: { lat, lon, name: 'Selected point' } });
+      try {
+        const response = await apiFetch('/api/location/reverse', { method: 'POST',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lat, lon }) });
+        if (response.ok) {
+          const place = await response.json();
+          dispatch({ type: 'SET_REVERSE_GEOCODE', payload: place.address || {} });
+          dispatch({ type: 'SET_LOCATION', payload: { name: place.name || place.display_name || 'Selected point' } });
         }
-        break;
+      } catch {
+        // The selected coordinates remain usable without reverse geocoding.
       }
-      case 'set_aoi_point':
-        setAOI({
-          type: 'point',
-          geometry: { type: 'Point', coordinates: [lon, lat] },
-          center: { lat, lon },
-          area: 0,
-          perimeter: 0,
-        });
-        break;
-      case 'set_aoi_radius':
-        setAOI({
-          type: 'radius',
-          geometry: { type: 'Point', coordinates: [lon, lat], radius: 1000 },
-          center: { lat, lon },
-          area: Math.PI * 1000 * 1000,
-          perimeter: 2 * Math.PI * 1000,
-        });
-        break;
-      case 'what_changed':
-        dispatch({ type: 'OPEN_CHAT' });
-        dispatch({
-          type: 'ADD_MESSAGE',
-          payload: {
-            id: Date.now(),
-            role: 'user',
-            text: `What changed at ${lat.toFixed(4)}°N, ${lon.toFixed(4)}°E since 2020?`,
-            timestamp: new Date(),
-          },
-        });
-        break;
-      case 'copy_coords':
-        navigator.clipboard?.writeText(`${lat.toFixed(6)}, ${lon.toFixed(6)}`);
-        break;
-      default:
-        break;
     }
-  }, [contextMenu, dispatch, setAOI]);
-
-  // Close context menu on click
-  useEffect(() => {
-    const handler = () => setContextMenu(null);
-    window.addEventListener('click', handler);
-    return () => window.removeEventListener('click', handler);
-  }, []);
+  };
 
   return (
     <div className="globe-container">
@@ -725,6 +288,15 @@ export default function GoogleMapViewer() {
         }}
       />
 
+      <div className="map-imagery-status glass-panel-subtle" role="status">
+        {historical ? historical.title : 'Reference basemap · date varies'}
+        {archiveStatus && <span> · {archiveStatus}</span>}
+        {layerStatus && <span> · {layerStatus}</span>}
+      </div>
+      {latestMeasurement && <div className="map-measurement glass-panel-subtle">
+        {latestMeasurement.type === 'measure_distance' ? `${(latestMeasurement.value / 1000).toFixed(2)} km`
+          : formatArea(latestMeasurement.value / 1e6)}
+      </div>}
       {/* Real Evidence Feature Inspector (replaces fake zone inspector) */}
       {activeFeatureInfo && (
         <div className="vector-inspector glass-panel">
@@ -803,6 +375,7 @@ export default function GoogleMapViewer() {
           <button onClick={() => handleContextAction('what_changed')}>
             🔍 What changed here?
           </button>
+          <button onClick={() => handleContextAction('pixel_spectrum')}>Inspect pixel spectrum</button>
           <button onClick={() => handleContextAction('copy_coords')}>
             📋 Copy coordinates
           </button>
@@ -820,19 +393,11 @@ export default function GoogleMapViewer() {
              drawingMode === 'measure_distance' ? '📏' :
              drawingMode === 'measure_area' ? '📐' : '✏️'}
           </span>
-          <span>Drawing: {drawingMode.replace('_', ' ')}</span>
-          <button
-            className="cancel-drawing-btn"
-            onClick={() => {
-              dispatch({ type: 'SET_DRAWING_MODE', payload: null });
-              if (aoiShapeRef.current) {
-                aoiShapeRef.current.setMap?.(null);
-                aoiShapeRef.current = null;
-              }
-            }}
-          >
-            ✕ Cancel
-          </button>
+          <span>{drawingHint}</span>
+          {drawingMode === "radius" && <label>Radius (m) <input type="number" min="10" max="100000" value={radius}
+            onChange={e => setRadius(e.target.value)} /></label>}
+          {canFinish && <button className="cancel-drawing-btn" onClick={finishDrawing}>Finish</button>}
+          <button className="cancel-drawing-btn" onClick={() => dispatch({ type: 'SET_DRAWING_MODE', payload: null })}>Cancel</button>
         </div>
       )}
     </div>
@@ -870,4 +435,89 @@ function formatArea(sqKm) {
   if (sqKm < 0.01) return `${Math.round(sqKm * 1e6)} m²`;
   if (sqKm < 1) return `${(sqKm * 100).toFixed(1)} ha`;
   return `${sqKm.toFixed(2)} km²`;
+}
+
+function wrapLongitude(lon) {
+  return ((lon + 180) % 360 + 360) % 360 - 180;
+}
+
+function readPoint(event, isGoogle) {
+  const p = event.latLng || event.latlng;
+  if (!p) return null;
+  return isGoogle ? [wrapLongitude(p.lng()), p.lat()] : [wrapLongitude(p.lng), p.lat];
+}
+
+function makeAOI(type, points, radius) {
+  const [lon, lat] = points[0];
+  if (type === 'point' || type === 'radius') {
+    const geometry = { type: 'Point', coordinates: [lon, lat] };
+    if (type === 'radius') geometry.radius = radius;
+    return { type, geometry, center: { lat, lon }, area: type === 'radius' ? Math.PI * radius ** 2 : 0 };
+  }
+  const [oppositeLon, oppositeLat] = points[1];
+  const vertices = type === 'rectangle' ? [[lon, lat], [oppositeLon, lat], [oppositeLon, oppositeLat], [lon, oppositeLat]] : points;
+  const ring = [...vertices, vertices[0]];
+  const radians = Math.PI / 180;
+  const area = Math.abs(vertices.reduce((sum, p, i) => {
+    const n = ring[i + 1];
+    return sum + wrapLongitude(n[0] - p[0]) * radians * (Math.sin(p[1] * radians) + Math.sin(n[1] * radians));
+  }, 0)) * 6371008.8 ** 2 / 2;
+  const mid = vertices.reduce((sum, p) => sum + wrapLongitude(p[0] - lon), 0);
+  const center = { lat: vertices.reduce((sum, p) => sum + p[1], 0) / vertices.length,
+    lon: wrapLongitude(lon + mid / vertices.length) };
+  return { type, geometry: { type: 'Polygon', coordinates: [ring] }, center, area };
+}
+
+function drawGeometry(engine, geometry, style, onClick) {
+  const { map, kind } = engine;
+  const { coordinates, type, radius } = geometry;
+  if (kind === 'leaflet') {
+    const layer = L.geoJSON({ type: 'Feature', properties: {}, geometry }, {
+      style: { ...style, interactive: !!onClick },
+      pointToLayer: (_, latlng) => radius ? L.circle(latlng, { ...style, radius, interactive: !!onClick })
+        : L.circleMarker(latlng, { ...style, radius: 6, interactive: !!onClick }),
+    }).addTo(map);
+    if (onClick) layer.on('click', onClick);
+    return () => layer.remove();
+  }
+  const g = window.google.maps;
+  const position = ([lon, lat]) => ({ lat, lng: lon });
+  const options = { map, clickable: !!onClick, strokeColor: style.color, fillColor: style.color,
+    strokeWeight: style.weight, fillOpacity: style.fillOpacity };
+  let shapes;
+  if (type === 'Point') {
+    shapes = radius ? [new g.Circle({ ...options, center: position(coordinates), radius })]
+      : [new g.Marker({ ...options, position: position(coordinates), icon: { path: g.SymbolPath.CIRCLE,
+        scale: 6, strokeColor: style.color, fillColor: style.color, fillOpacity: 1 } })];
+  } else if (type === 'LineString') {
+    shapes = [new g.Polyline({ ...options, path: coordinates.map(position) })];
+  } else {
+    const polygons = type === 'MultiPolygon' ? coordinates : [coordinates];
+    shapes = polygons.map(rings => new g.Polygon({ ...options, paths: rings.map(ring => ring.map(position)) }));
+  }
+  if (onClick) shapes.forEach(shape => shape.addListener('click', onClick));
+  return () => shapes.forEach(shape => shape.setMap(null));
+}
+
+function tileUrlAt(url, tile, zoom) {
+  const width = 2 ** zoom;
+  const x = ((tile.x % width) + width) % width;
+  return tile.y >= 0 && tile.y < width ? url.replace('{z}', zoom).replace('{x}', x).replace('{y}', tile.y) : null;
+}
+
+function addOverlay(engine, url, opacity) {
+  const { map } = engine;
+  if (engine.kind === 'leaflet') {
+    const layer = L.tileLayer(url, { opacity, attribution: 'Google Earth Engine' }).addTo(map);
+    return () => layer.remove();
+  }
+  const layer = new window.google.maps.ImageMapType({
+    getTileUrl: (tile, zoom) => tileUrlAt(url, tile, zoom),
+    tileSize: new window.google.maps.Size(256, 256), opacity,
+  });
+  map.overlayMapTypes.push(layer);
+  return () => {
+    const index = map.overlayMapTypes.getArray().indexOf(layer);
+    if (index >= 0) map.overlayMapTypes.removeAt(index);
+  };
 }
